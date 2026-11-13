@@ -48,6 +48,11 @@ struct Record {
   bool pooled = false;
   bool exported = false;
   int map_count = 0;
+  // Whether the backing's bytes are charged to (ns, domain), and whether the
+  // buffer holds a namespace allocation-count slot.  External and imported
+  // buffers are not charged; finalization gives back only what was taken.
+  bool accounted = false;
+  bool counted = false;
   std::uint64_t created_epoch = 0;
   std::string label;
   std::uint32_t meta_crc = 0;
@@ -125,7 +130,7 @@ class RuntimeImpl : public std::enable_shared_from_this<RuntimeImpl> {
   ~RuntimeImpl();
 
   Result<Record> allocate_record(const AllocationRequest& req);
-  Result<ExportDescriptor> export_descriptor(const Control& ctl);
+  Result<ExportDescriptor> export_descriptor(Control& ctl);
   Result<std::shared_ptr<Control>> import_descriptor(const ExportDescriptor& desc, NamespaceId ns, const std::string& label);
   Result<RuntimeStats> runtime_stats() const;
   Result<std::vector<BackendInfo>> backends_info() const;
@@ -157,7 +162,7 @@ class RuntimeImpl : public std::enable_shared_from_this<RuntimeImpl> {
   Status reserve_amount(NamespaceId ns, MemoryDomain d, std::uint64_t bytes);
   Status commit_amount(NamespaceId ns, MemoryDomain d, std::uint64_t bytes);
   void unreserve_amount(NamespaceId ns, MemoryDomain d, std::uint64_t bytes);
-  void checkout_amount(NamespaceId ns, MemoryDomain d, std::uint64_t bytes);
+  Status checkout_amount(NamespaceId ns, NamespaceId previous_owner, MemoryDomain d, std::uint64_t reserved, std::uint64_t bytes);
   void release_amount(NamespaceId ns, MemoryDomain d, std::uint64_t bytes, bool pooled);
   void free_accounting(NamespaceId ns, MemoryDomain d, std::uint64_t bytes);
   Status reserve_count(NamespaceId ns);

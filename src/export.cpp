@@ -16,9 +16,13 @@ std::uint32_t meta_crc_of(const Record& r) {
   crc = crc32c(&r.alignment, sizeof(r.alignment), crc);
   return crc;
 }
-Result<ExportDescriptor> RuntimeImpl::export_descriptor(const Control& ctl) {
+Result<ExportDescriptor> RuntimeImpl::export_descriptor(Control& ctl) {
+  std::lock_guard<std::mutex> lk(ctl.mtx);
   const Record& r = ctl.rec;
   if (r.flags.exportable == false) return Error(ErrorCode::permission_failure, "export: buffer not exportable");
+  // The namespace policy gates export as well as the per-buffer flag.
+  auto owner_ns = namespace_info(r.ns);
+  if (owner_ns && !owner_ns->allow_export) return Error(ErrorCode::permission_failure, "export: namespace disallows export");
   ExportDescriptor d;
   d.format_version = kExportFormatVersion;
   d.buffer_id = r.id;
@@ -50,6 +54,9 @@ Result<ExportDescriptor> RuntimeImpl::export_descriptor(const Control& ctl) {
     d.handle_kind = "local";
     d.handle = std::to_string(reinterpret_cast<std::uintptr_t>(this));
   }
+  // From here on the backing can be opened through the descriptor, so it must
+  // be released with the buffer rather than recycled through the pool.
+  ctl.rec.exported = true;
   ++telem_.export_count;
   note("export", std::string(to_string(r.domain)) + " id=" + std::to_string(r.id.lo));
   return ok(std::move(d));

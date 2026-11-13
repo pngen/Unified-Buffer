@@ -26,10 +26,9 @@ RuntimeImpl::RuntimeImpl(const RuntimeConfig& c) : cfg(c) {
 
   if (cfg.enable_host) host_ = std::make_unique<HostDomain>(cfg.host_capacity_hint);
 
-  int cuda_devs = 0;
 #ifdef UNIFIED_BUFFER_HAS_CUDA
   if (cuda_support::available()) {
-    cuda_devs = cuda_support::device_count();
+    const int cuda_devs = cuda_support::device_count();
     cuda_device_ = std::make_unique<CudaDeviceDomain>();
     cuda_pinned_ = std::make_unique<CudaPinnedDomain>();
     if (cuda_devs > 0) device_cuda_ = 0;
@@ -160,7 +159,13 @@ Status RuntimeImpl::reserve_amount(NamespaceId ns, MemoryDomain d, std::uint64_t
   auto& comm = ns_committed_[ns][d];
   auto& res = ns_reserved_[ns][d];
   std::uint64_t cap = cap_for(d);
-  if (cap && (comm + res + bytes > cap)) return Error(ErrorCode::out_of_capacity, "reserve: domain capacity exceeded");
+  if (cap) {
+    // The cap bounds the domain across every namespace, not only the caller's.
+    std::uint64_t load = 0;
+    for (const auto& [id, bydom] : ns_committed_) { (void)id; auto it = bydom.find(d); if (it != bydom.end()) load += it->second; }
+    for (const auto& [id, bydom] : ns_reserved_) { (void)id; auto it = bydom.find(d); if (it != bydom.end()) load += it->second; }
+    if (load + bytes > cap) return Error(ErrorCode::out_of_capacity, "reserve: domain capacity exceeded");
+  }
   std::uint64_t quota = domain_quota(ns, d);
   if (quota && (comm + res + bytes > quota)) { ++telem_.quota_rejections; return Error(ErrorCode::quota_exceeded, "reserve: quota exceeded"); }
   res += bytes;
@@ -186,11 +191,28 @@ void RuntimeImpl::unreserve_amount(NamespaceId ns, MemoryDomain d, std::uint64_t
   if (res >= bytes) res -= bytes; else res = 0;
 }
 
-void RuntimeImpl::checkout_amount(NamespaceId ns, MemoryDomain d, std::uint64_t bytes) {
+// A pooled backing is already committed, to the namespace that released it.
+// Taking it out of the pool hands that commitment to the new owner and drops
+// the reservation made for the request: memory that already exists needs none.
+// A backing larger than the request is refused if it would not fit the new
+// owner's quota; nothing is changed in that case.
+Status RuntimeImpl::checkout_amount(NamespaceId ns, NamespaceId previous_owner, MemoryDomain d, std::uint64_t reserved, std::uint64_t bytes) {
   std::lock_guard<std::mutex> lk(ns_mtx_);
+  auto& res = ns_reserved_[ns][d];
+  const std::uint64_t held = (res >= reserved) ? res - reserved : 0;
+  if (previous_owner != ns) {
+    auto& comm = ns_committed_[ns][d];
+    std::uint64_t quota = domain_quota(ns, d);
+    if (quota && (comm + held + bytes > quota)) return Error(ErrorCode::quota_exceeded, "pool checkout: quota exceeded");
+    auto& prev = ns_committed_[previous_owner][d];
+    prev = (prev >= bytes) ? prev - bytes : 0;
+    comm += bytes;
+  }
+  res = held;
   ns_allocated_[ns][d] += bytes;
   auto& idle = pool_idle_by_domain_[d];
   idle = (idle >= bytes) ? idle - bytes : 0;
+  return ok_status();
 }
 
 void RuntimeImpl::release_amount(NamespaceId ns, MemoryDomain d, std::uint64_t bytes, bool pooled) {
@@ -260,6 +282,9 @@ PoolKey RuntimeImpl::make_pool_key(const Record& rec) const {
 Status RuntimeImpl::validate_request(const AllocationRequest& req, std::uint64_t& alignment, std::uint64_t& class_size) {
   if (req.size == 0) return Error(ErrorCode::invalid_argument, "allocation: zero-size request");
   if (req.size > (1ULL << 48)) return Error(ErrorCode::invalid_argument, "allocation: impossible size");
+  // Quotas and policy hang off the namespace: an unregistered one has none,
+  // so it must not be allocated into.
+  if (!namespace_info(req.ns)) return Error(ErrorCode::not_found, "allocation: unknown namespace");
   auto* dom = domain(req.domain);
   if (!dom) return Error(ErrorCode::unsupported_domain, std::string("allocation: domain ") + std::string(to_string(req.domain)) + " not enabled");
   alignment = req.alignment;
@@ -272,6 +297,9 @@ Status RuntimeImpl::validate_request(const AllocationRequest& req, std::uint64_t
   if (alignment > 4096) return Error(ErrorCode::alignment_error, "allocation: alignment too large");
   if (req.domain == MemoryDomain::DEVICE) {
     if (req.device.index < 0) return Error(ErrorCode::invalid_device, "allocation: DEVICE requires a device index");
+    // The device domain allocates on the runtime's active device only; any
+    // other index would be recorded for memory that lives somewhere else.
+    if (req.device.index != device_cuda_) return Error(ErrorCode::invalid_device, "allocation: device index is not served by this runtime");
   }
   auto up = align_up(req.size, alignment);
   if (!up) return Error(ErrorCode::overflow, "allocation: size+alignment overflow");
@@ -310,6 +338,8 @@ Result<Record> RuntimeImpl::allocate_record(const AllocationRequest& req) {
   rec.created_epoch = now_epoch_ms();
   rec.ownership = Ownership::RUNTIME;
   rec.meta_crc = 0;
+  rec.accounted = true;
+  rec.counted = true;
 
   // Pool attempt.
   bool from_pool = false;
@@ -317,15 +347,22 @@ Result<Record> RuntimeImpl::allocate_record(const AllocationRequest& req) {
   if (req.flags.pooled && cfg.enable_pool && cfg.pool.enabled) {
     PoolKey key = make_pool_key(rec);
     auto slot = pool_take(key, req.ns, class_size);
+    // Pooling the same class may be from a different namespace; the slot
+    // records the previous owner for accounting and zeroing policy.  A slot
+    // the new owner's quota cannot take goes back to the pool and the request
+    // is served by a fresh allocation.
+    if (slot && !checkout_amount(req.ns, slot->last_owner, req.domain, class_size, slot->backing.committed).ok()) {
+      const NamespaceId owner = slot->last_owner;
+      const std::uint64_t committed = slot->backing.committed;
+      if (!pool_put(key, std::move(*slot))) free_accounting(owner, req.domain, committed);
+      slot.reset();
+    }
     if (slot) {
       rec.backing = std::move(slot->backing);
       rec.pooled = true;
       rec.committed = rec.backing.committed;
       from_pool = true;
       last_owner = slot->last_owner;
-      // Pooling the same class may be from a different namespace; the slot
-      // records the previous owner for zeroing policy.
-      checkout_amount(req.ns, req.domain, rec.committed);
     } else {
       ++telem_.pool_misses;
     }
@@ -375,8 +412,12 @@ Result<Record> RuntimeImpl::allocate_record(const AllocationRequest& req) {
   if (want_zero) {
     auto z = domain(req.domain)->zero(rec.backing, 0, rec.backing.committed);
     if (!z.ok()) {
-      // On zero failure (rare), roll back cleanly.
-      if (from_pool) { free_accounting(req.ns, req.domain, rec.committed); } else { unreserve_amount(req.ns, req.domain, class_size); domain(req.domain)->free(rec.backing); release_count(req.ns); }
+      // On zero failure (rare), roll back cleanly: the backing is committed
+      // to this namespace by now whether it came from the pool or not.
+      const std::uint64_t committed = rec.committed;
+      domain(req.domain)->free(rec.backing);
+      free_accounting(req.ns, req.domain, committed);
+      release_count(req.ns);
       ++telem_.failed_allocations;
       return Error(z.error());
     }
@@ -421,7 +462,9 @@ void RuntimeImpl::finalize(Control* ctl, bool return_to_pool) {
   bool went_pooled = false;
 
   if (backing_present && rec.ownership != Ownership::BORROWED) {
-    if (return_to_pool && rec.pool_eligible && rec.flags.pooled && cfg.enable_pool && cfg.pool.enabled) {
+    // An exported backing is never pooled: holders of its descriptor could
+    // still open it and would reach whatever buffer reused it.
+    if (return_to_pool && rec.pool_eligible && rec.flags.pooled && !rec.exported && cfg.enable_pool && cfg.pool.enabled) {
       // Secure reuse: if the pool will hand this backing to another owner,
       // apply the policy zeroing before it returns to the pool.
       auto ns = namespace_info(rec.ns);
@@ -444,7 +487,9 @@ void RuntimeImpl::finalize(Control* ctl, bool return_to_pool) {
       if (rec.ownership == Ownership::ADOPTED) rec.ownership = Ownership::RUNTIME;
       auto* dom = domain(rec.domain);
       if (dom) dom->free(rec.backing);
-      free_accounting(rec.ns, rec.domain, rec.committed);
+      // Only bytes that were charged are given back: wrapped and imported
+      // memory never was, and subtracting it would hide other live buffers.
+      if (rec.accounted) free_accounting(rec.ns, rec.domain, rec.committed);
       rec.backing = NativeAllocation{};
     }
   } else {
@@ -452,7 +497,7 @@ void RuntimeImpl::finalize(Control* ctl, bool return_to_pool) {
   }
 
   rec.state = BufferState::RELEASED;
-  release_count(rec.ns);
+  if (rec.counted) release_count(rec.ns);
 
   {
     std::unique_lock<std::shared_mutex> ulk(registry_mtx_);
@@ -584,9 +629,11 @@ Result<std::shared_ptr<Control>> RuntimeImpl::wrap_external(const ExternalMemory
                  : (desc.ownership == ExternalOwnership::ADOPT) ? Ownership::ADOPTED : Ownership::SHARED;
   rec.flags.zero_on_alloc = false;
   rec.flags.pooled = false;
+  rec.counted = true;
   rec.state = BufferState::ALLOCATED;
   rec.backing.pointer = desc.pointer;
-  rec.backing.host_map = desc.pointer;
+  // A device pointer is not a CPU address: only CPU-accessible domains get a host alias.
+  rec.backing.host_map = (desc.domain == MemoryDomain::DEVICE) ? nullptr : desc.pointer;
   rec.backing.size = desc.size;
   rec.backing.committed = desc.size;
   rec.backing.alignment = rec.alignment;
@@ -714,11 +761,20 @@ Result<std::shared_ptr<Control>> RuntimeImpl::migrate(const std::shared_ptr<Cont
   if (!commit.ok()) { tdom->free(newbacking); unreserve_amount(rec.ns, target, class_size); return Error(commit.error()); }
   // Verify destination before discarding the source.
   auto vchk = tdom->verify(newbacking, 0, newbacking.committed);
-  if (!vchk.ok()) { tdom->free(newbacking); if (target != MemoryDomain::DEVICE) free_accounting(rec.ns, target, newbacking.committed); unreserve_amount(rec.ns, target, class_size); return Error(vchk.error()); }
+  if (!vchk.ok()) {
+    // The destination is committed by now: give exactly that back (free()
+    // clears the descriptor, so the size is taken first).
+    const std::uint64_t new_committed = newbacking.committed;
+    tdom->free(newbacking);
+    free_accounting(rec.ns, target, new_committed);
+    return Error(vchk.error());
+  }
   // Swap binding.
   MemoryDomain old_domain = rec.domain;
   auto oldbacking = std::move(rec.backing);
   std::uint64_t old_committed = rec.committed;
+  const Ownership old_ownership = rec.ownership;
+  const bool old_accounted = rec.accounted;
   rec.backing = std::move(newbacking);
   rec.domain = target;
   rec.backend = tdom->backend();
@@ -726,14 +782,19 @@ Result<std::shared_ptr<Control>> RuntimeImpl::migrate(const std::shared_ptr<Cont
   rec.committed = rec.backing.committed;
   rec.pooled = false;
   rec.pool_eligible = false;
+  // The new backing was allocated and charged by the runtime, whatever the
+  // source was: the buffer is runtime-owned from here on.
+  rec.ownership = Ownership::RUNTIME;
+  rec.accounted = true;
   ++rec.generation;
   rec.state = BufferState::ALLOCATED;
   rec.meta_crc = meta_crc_of(rec);
-  // Release the old authority.
+  // Release the old authority.  Borrowed memory stays the caller's and is
+  // never freed; memory that was not charged has no accounting to release.
   if (oldbacking.pointer || oldbacking.host_map) {
     auto* odom = domain(old_domain);
-    if (odom) odom->free(oldbacking);
-    free_accounting(rec.ns, old_domain, old_committed);
+    if (odom && old_ownership != Ownership::BORROWED) odom->free(oldbacking);
+    if (old_accounted) free_accounting(rec.ns, old_domain, old_committed);
   }
   ++telem_.migration_count;
   note("migrate", std::string(to_string(old_domain)) + " -> " + std::string(to_string(target)) + " id=" + std::to_string(rec.id.lo));
@@ -780,6 +841,8 @@ Result<BufferHandle> Runtime::migrate(const BufferHandle& h, MemoryDomain target
   if (!impl_) return Error(ErrorCode::closed, "runtime is closed");
   auto alive = h.validate_alive();
   if (!alive.ok()) return Error(alive.error());
+  // A buffer is accounted and freed by the runtime that created it.
+  if (h.rt_ != impl_) return Error(ErrorCode::invalid_argument, "migrate: handle belongs to another runtime");
   auto ctl = impl_->migrate(h.ctl_, target);
   if (!ctl.ok()) return Error(ctl.error());
   // The migrated control has a new generation; return a fresh handle.
@@ -793,6 +856,7 @@ Result<ExportDescriptor> Runtime::export_buffer(const BufferHandle& h) {
   if (!impl_) return Error(ErrorCode::closed, "runtime is closed");
   auto alive = h.validate_alive();
   if (!alive.ok()) return Error(alive.error());
+  if (h.rt_ != impl_) return Error(ErrorCode::invalid_argument, "export: handle belongs to another runtime");
   return impl_->export_descriptor(*h.ctl_);
 }
 

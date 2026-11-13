@@ -133,6 +133,9 @@ Result<BufferMap> BufferHandle::map(AccessMode access) {
 Result<BufferLease> BufferHandle::acquire_read() {
   auto v = validate_alive(); if (!v.ok()) return Error(v.error());
   std::lock_guard<std::mutex> lk(ctl_->mtx);
+  // Checked again under the lock: a migration may have advanced the
+  // generation since validate_alive() looked.
+  if (gen_ != ctl_->rec.generation) return Error(ErrorCode::stale_generation, "stale generation");
   if (ctl_->exclusive_leases > 0 || ctl_->write_leases > 0) { ++rt_->counters().lease_conflicts; return Error(ErrorCode::lease_conflict, "read lease conflicts with write/exclusive"); }
   ++ctl_->read_leases;
   if (ctl_->rec.state == BufferState::ALLOCATED) ctl_->rec.state = BufferState::IN_USE;
@@ -142,6 +145,7 @@ Result<BufferLease> BufferHandle::acquire_read() {
 Result<BufferLease> BufferHandle::acquire_write() {
   auto v = validate_alive(); if (!v.ok()) return Error(v.error());
   std::lock_guard<std::mutex> lk(ctl_->mtx);
+  if (gen_ != ctl_->rec.generation) return Error(ErrorCode::stale_generation, "stale generation");
   if (ctl_->exclusive_leases > 0 || ctl_->write_leases > 0 || ctl_->read_leases > 0) { ++rt_->counters().lease_conflicts; return Error(ErrorCode::lease_conflict, "write lease conflicts with active leases"); }
   ++ctl_->write_leases;
   if (ctl_->rec.state == BufferState::ALLOCATED || ctl_->rec.state == BufferState::MAPPED) ctl_->rec.state = BufferState::IN_USE;
@@ -151,6 +155,7 @@ Result<BufferLease> BufferHandle::acquire_write() {
 Result<BufferLease> BufferHandle::acquire_exclusive() {
   auto v = validate_alive(); if (!v.ok()) return Error(v.error());
   std::lock_guard<std::mutex> lk(ctl_->mtx);
+  if (gen_ != ctl_->rec.generation) return Error(ErrorCode::stale_generation, "stale generation");
   if (ctl_->exclusive_leases > 0 || ctl_->write_leases > 0 || ctl_->read_leases > 0) { ++rt_->counters().lease_conflicts; return Error(ErrorCode::lease_conflict, "exclusive lease conflicts with active leases"); }
   ++ctl_->exclusive_leases;
   if (ctl_->rec.state == BufferState::ALLOCATED || ctl_->rec.state == BufferState::MAPPED) ctl_->rec.state = BufferState::IN_USE;
@@ -186,11 +191,12 @@ Result<std::uint32_t> BufferHandle::checksum() {
 Status BufferHandle::copy_to(void* dst, std::uint64_t dst_offset, std::uint64_t len) {
   auto v = ensure_valid(AccessMode::READ); if (!v.ok()) return Error(v.error());
   if (!dst) return Error(ErrorCode::invalid_argument, "copy_to: null dst");
-  {
-    std::lock_guard<std::mutex> lk(ctl_->mtx);
-    if (dst_offset > ctl_->rec.size || len > ctl_->rec.size - dst_offset) return Error(ErrorCode::bounds_error, "copy_to: length exceeds buffer");
-    if (!range_in_bounds(0, len, ctl_->rec.committed)) return Error(ErrorCode::bounds_error, "copy_to: length exceeds backing");
-  }
+  // The buffer stays locked for the whole copy: a migration swaps and frees
+  // the backing under this mutex, and must not do so mid-copy.
+  std::lock_guard<std::mutex> lk(ctl_->mtx);
+  if (gen_ != ctl_->rec.generation) return Error(ErrorCode::stale_generation, "stale generation");
+  if (dst_offset > ctl_->rec.size || len > ctl_->rec.size - dst_offset) return Error(ErrorCode::bounds_error, "copy_to: length exceeds buffer");
+  if (!range_in_bounds(0, len, ctl_->rec.committed)) return Error(ErrorCode::bounds_error, "copy_to: length exceeds backing");
   const void* src = ctl_->rec.backing.host_map ? ctl_->rec.backing.host_map : ctl_->rec.backing.pointer;
   bool src_dev = ctl_->rec.domain == MemoryDomain::DEVICE;
   auto r = internal::copy_memory(static_cast<char*>(dst) + dst_offset, src, len, false, src_dev);
@@ -202,11 +208,11 @@ Status BufferHandle::copy_to(void* dst, std::uint64_t dst_offset, std::uint64_t 
 Status BufferHandle::copy_from(const void* src, std::uint64_t src_offset, std::uint64_t len) {
   auto v = ensure_valid(AccessMode::WRITE); if (!v.ok()) return Error(v.error());
   if (!src) return Error(ErrorCode::invalid_argument, "copy_from: null src");
-  {
-    std::lock_guard<std::mutex> lk(ctl_->mtx);
-    if (len > ctl_->rec.size) return Error(ErrorCode::bounds_error, "copy_from: length exceeds buffer");
-    if (!range_in_bounds(0, len, ctl_->rec.committed)) return Error(ErrorCode::bounds_error, "copy_from: length exceeds backing");
-  }
+  // Held for the whole copy (see copy_to).
+  std::lock_guard<std::mutex> lk(ctl_->mtx);
+  if (gen_ != ctl_->rec.generation) return Error(ErrorCode::stale_generation, "stale generation");
+  if (len > ctl_->rec.size) return Error(ErrorCode::bounds_error, "copy_from: length exceeds buffer");
+  if (!range_in_bounds(0, len, ctl_->rec.committed)) return Error(ErrorCode::bounds_error, "copy_from: length exceeds backing");
   void* dst = ctl_->rec.backing.host_map ? ctl_->rec.backing.host_map : ctl_->rec.backing.pointer;
   bool dst_dev = ctl_->rec.domain == MemoryDomain::DEVICE;
   auto r = internal::copy_memory(dst, static_cast<const char*>(src) + src_offset, len, dst_dev, false);

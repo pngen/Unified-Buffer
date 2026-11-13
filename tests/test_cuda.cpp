@@ -82,8 +82,49 @@ static void pinned_capacity() {
   if (s2.ok()) CHECK_EQ((long long)s2.value().pinned_host_bytes, 0);
 }
 
+static void device_request_validation() {
+  Runtime rt;
+  auto devs = rt.devices();
+  if (!devs.ok() || devs.value().empty() || !devs.value()[0].available) {
+    std::printf("  [skip] CUDA device not available\n");
+    return;
+  }
+  // A device index the runtime does not serve is refused, not silently placed
+  // on another device under the requested label.
+  AllocationRequest bad; bad.size = 4096; bad.domain = MemoryDomain::DEVICE; bad.flags.zero_on_alloc = false; bad.flags.pooled = false;
+  bad.device.index = static_cast<int>(devs.value().size()) + 3;
+  auto rb = rt.allocate(bad);
+  CHECK_FALSE(rb.ok());
+  if (!rb.ok()) CHECK_TRUE(rb.error() == ErrorCode::invalid_device);
+
+  // A wrapped device pointer is not CPU-addressable: it gets no host alias,
+  // and reads go through a device copy.
+  AllocationRequest dreq = bad; dreq.device.index = devs.value()[0].index;
+  auto rd = rt.allocate(dreq); CHECK_TRUE(rd.ok());
+  if (!rd.ok()) return;
+  auto dp = rd.value().device_pointer(); CHECK_TRUE(dp.ok());
+  if (!dp.ok()) return;
+  ExternalMemoryDesc ext;
+  ext.pointer = dp.value(); ext.size = 4096; ext.domain = MemoryDomain::DEVICE;
+  ext.device = DeviceId{BackendId::CUDA, dreq.device.index}; ext.ownership = ExternalOwnership::BORROW;
+  auto wrapped = rt.wrap_external(ext); CHECK_TRUE(wrapped.ok());
+  if (wrapped.ok()) {
+    auto v = wrapped.value().view(0, 16, AccessMode::READ);
+    CHECK_TRUE(v.ok());
+    if (v.ok()) { CHECK_TRUE(v.value().data() == nullptr); v.value().release(); }
+    unsigned char out[16] = {};
+    CHECK_TRUE(wrapped.value().copy_to(out, 0, sizeof(out)).ok());
+    wrapped.value().release();
+  }
+  rd.value().release();
+  auto s = rt.stats();
+  CHECK_TRUE(s.ok());
+  if (s.ok()) CHECK_EQ((long long)s.value().device_bytes, 0);
+}
+
 int main() {
   cuda_roundtrip();
   pinned_capacity();
+  device_request_validation();
   return ubtest::report("cuda");
 }

@@ -61,11 +61,23 @@ void SharedMemoryDomain::init() {
 #if defined(_WIN32)
 Result<NativeAllocation> SharedMemoryDomain::allocate(std::uint64_t bytes, std::uint64_t alignment) {
   if (bytes == 0) return Error(ErrorCode::invalid_argument, "shared alloc: zero size");
-  // Unique mapping name.
-  std::string name = make_unique_name();
-  HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-                                static_cast<DWORD>(bytes), name.c_str());
-  if (!h) return Error(ErrorCode::out_of_capacity, "shared alloc: CreateFileMapping failed");
+  // Unique mapping name.  The size is passed as two halves: dropping the
+  // high one would create a mapping smaller than the request.  If an object
+  // of that name already exists the call opens it instead of creating one,
+  // which would alias another owner's memory, so such a handle is discarded
+  // and the next name is tried.
+  std::string name;
+  HANDLE h = nullptr;
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    name = make_unique_name();
+    h = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                           static_cast<DWORD>(bytes >> 32), static_cast<DWORD>(bytes & 0xFFFFFFFFULL), name.c_str());
+    if (!h) return Error(ErrorCode::out_of_capacity, "shared alloc: CreateFileMapping failed");
+    if (GetLastError() != ERROR_ALREADY_EXISTS) break;
+    CloseHandle(h);
+    h = nullptr;
+  }
+  if (!h) return Error(ErrorCode::backend_failure, "shared alloc: no unused mapping name");
   void* view = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, bytes);
   if (!view) { CloseHandle(h); return Error(ErrorCode::mapping_failure, "shared alloc: MapViewOfFile failed"); }
   auto st = std::make_shared<SharedState>();

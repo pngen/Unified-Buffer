@@ -19,6 +19,11 @@ namespace unified_buffer {
 struct FileState {
   std::uint64_t size = 0;
   std::string path;
+  // A file this domain created whose path was never handed out cannot be
+  // reopened by anyone, so it is removed with the allocation.  Once the path
+  // has been exported the file is left for whoever holds it.
+  bool created = false;
+  bool exported = false;
 #if defined(_WIN32)
   HANDLE file = nullptr;
   HANDLE mapping = nullptr;
@@ -27,6 +32,7 @@ struct FileState {
     if (view) UnmapViewOfFile(view);
     if (mapping) CloseHandle(mapping);
     if (file) CloseHandle(file);
+    if (created && !exported) DeleteFileA(path.c_str());
   }
 #elif defined(__linux__)
   int fd = -1;
@@ -67,19 +73,27 @@ static std::uint64_t file_counter() { static std::atomic<std::uint64_t> c{0}; re
 #if defined(_WIN32)
 Result<NativeAllocation> FileBackedDomain::allocate(std::uint64_t bytes, std::uint64_t alignment) {
   if (bytes == 0) return Error(ErrorCode::invalid_argument, "file alloc: zero size");
-  std::string path = base_dir_ + "\\ubf_" + std::to_string(file_counter()) + ".bin";
-  HANDLE f = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (f == INVALID_HANDLE_VALUE) return Error(ErrorCode::backend_failure, "file alloc: CreateFile failed");
+  // The file names are a per-process sequence, so another runtime (or an
+  // earlier run) may already own the next one.  An existing file is never
+  // reused: it can be a buffer someone persisted or still has mapped.
+  std::string path;
+  HANDLE f = INVALID_HANDLE_VALUE;
+  for (;;) {
+    path = base_dir_ + "\\ubf_" + std::to_string(file_counter()) + ".bin";
+    f = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                    CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) break;
+    if (GetLastError() != ERROR_FILE_EXISTS) return Error(ErrorCode::backend_failure, "file alloc: CreateFile failed");
+  }
   LARGE_INTEGER sz; sz.QuadPart = static_cast<LONGLONG>(bytes);
-  if (!SetFilePointerEx(f, sz, nullptr, FILE_BEGIN)) { CloseHandle(f); return Error(ErrorCode::backend_failure, "file alloc: seek failed"); }
-  if (!SetEndOfFile(f)) { CloseHandle(f); return Error(ErrorCode::out_of_capacity, "file alloc: truncate failed"); }
+  if (!SetFilePointerEx(f, sz, nullptr, FILE_BEGIN)) { CloseHandle(f); DeleteFileA(path.c_str()); return Error(ErrorCode::backend_failure, "file alloc: seek failed"); }
+  if (!SetEndOfFile(f)) { CloseHandle(f); DeleteFileA(path.c_str()); return Error(ErrorCode::out_of_capacity, "file alloc: truncate failed"); }
   HANDLE m = CreateFileMappingA(f, nullptr, PAGE_READWRITE, 0, 0, nullptr);
-  if (!m) { CloseHandle(f); return Error(ErrorCode::mapping_failure, "file alloc: CreateFileMapping failed"); }
+  if (!m) { CloseHandle(f); DeleteFileA(path.c_str()); return Error(ErrorCode::mapping_failure, "file alloc: CreateFileMapping failed"); }
   void* view = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, bytes);
-  if (!view) { CloseHandle(m); CloseHandle(f); return Error(ErrorCode::mapping_failure, "file alloc: MapViewOfFile failed"); }
+  if (!view) { CloseHandle(m); CloseHandle(f); DeleteFileA(path.c_str()); return Error(ErrorCode::mapping_failure, "file alloc: MapViewOfFile failed"); }
   auto st = std::make_shared<FileState>();
-  st->file = f; st->mapping = m; st->view = view; st->size = bytes; st->path = path;
+  st->file = f; st->mapping = m; st->view = view; st->size = bytes; st->path = path; st->created = true;
   NativeAllocation a;
   a.pointer = view; a.host_map = view; a.size = bytes; a.committed = bytes;
   a.alignment = alignment ? alignment : 64;
@@ -100,12 +114,17 @@ Result<std::uint64_t> FileBackedDomain::free(NativeAllocation& a) {
 Result<std::string> FileBackedDomain::export_handle(const NativeAllocation& a) const {
   auto st = std::static_pointer_cast<FileState>(a.state);
   if (!st) return Error(ErrorCode::state_invalid, "file export: no state");
+  st->exported = true;
   return ok(st->path);
 }
 
 bool path_is_beneath(const std::string& base, const std::string& path) {
-  if (path.rfind(base, 0) != 0) return false;
-  return true;
+  if (base.empty() || path.rfind(base, 0) != 0) return false;
+  // The prefix has to end at a directory boundary: "C:\data" is not a parent
+  // of "C:\database\x.bin".
+  const char last = base.back();
+  if (last == '\\' || last == '/') return true;
+  return path.size() > base.size() && (path[base.size()] == '\\' || path[base.size()] == '/');
 }
 
 Result<NativeAllocation> FileBackedDomain::import_handle(const std::string& path, std::uint64_t size, std::uint64_t alignment) const {
