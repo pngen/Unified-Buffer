@@ -75,7 +75,8 @@ class Runtime {
   bool closed() const;
 
   // --- namespaces ---
-  Status create_namespace(const NamespaceConfig& cfg);
+  // Returns the id to put into AllocationRequest::ns.
+  Result<NamespaceId> create_namespace(const NamespaceConfig& cfg);
   Result<NamespaceConfig> namespace_info(NamespaceId id) const;
 
   // Access to the shared implementation for internal/advanced use.

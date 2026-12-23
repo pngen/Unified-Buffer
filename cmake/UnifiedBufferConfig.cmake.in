@@ -1,9 +1,11 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
-# The library may have been built against CUDA; the imported target references
-# CUDA::cudart in that case.  Locate the toolkit (no-op if not needed).
-find_dependency(CUDAToolkit QUIET)
+# Only a library built with the CUDA backend needs the toolkit; looking for it
+# otherwise would make the package unusable on a machine without one.
+if(@UB_HAS_CUDA@)
+  find_dependency(CUDAToolkit)
+endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/UnifiedBufferTargets.cmake")
 

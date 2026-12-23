@@ -1,15 +1,31 @@
 #ifdef UNIFIED_BUFFER_HAS_CUDA
 #include "unified_buffer/backends/cuda_backend.hpp"
 #include "unified_buffer/core/checked_math.hpp"
-#include <cuda_runtime.h>
+#include "cuda_scope.hpp"
 #include <cstring>
 
 namespace unified_buffer {
 namespace {
-Error cu_err(cudaError_t e, const char* op) {
-  if (e == cudaSuccess) return Error();
-  return Error(ErrorCode::backend_failure, std::string(op) + ": " + cudaGetErrorString(e));
+using internal::DeviceScope;
+
+// cudaMalloc and cudaHostAlloc take no alignment.  A stricter one than they
+// give is met inside a larger block, whose start is what has to be freed.
+struct CudaBlock { void* base = nullptr; };
+
+void* align_within(void* base, std::uint64_t alignment) {
+  const auto p = reinterpret_cast<std::uintptr_t>(base);
+  return reinterpret_cast<void*>((p + alignment - 1) & ~static_cast<std::uintptr_t>(alignment - 1));
 }
+
+void* block_of(const NativeAllocation& a) {
+  return a.state ? std::static_pointer_cast<CudaBlock>(a.state)->base : a.pointer;
+}
+
+Status select_failed(cudaError_t e) {
+  return Error(ErrorCode::backend_failure, std::string("cudaSetDevice: ") + cudaGetErrorString(e));
+}
+
+constexpr std::uint64_t kNativeAlignment = 256;
 }  // namespace
 
 namespace cuda_support {
@@ -39,34 +55,31 @@ Result<CudaDeviceInfo> device_info(int index) {
   info.name = prop.name;
   info.compute_major = prop.major;
   info.compute_minor = prop.minor;
-  info.runtime_version = prop.major * 1000 + prop.minor * 10;
+  int runtime = 0;
+  if (cudaRuntimeGetVersion(&runtime) == cudaSuccess) info.runtime_version = runtime;
   int driver = 0;
   if (cudaDriverGetVersion(&driver) == cudaSuccess) info.driver_version = driver;
   size_t free_b = 0, total_b = 0;
-  if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) { info.total_memory = total_b; info.free_memory = free_b; }
+  DeviceScope scope(index);
+  if (scope.error() == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) { info.total_memory = total_b; info.free_memory = free_b; }
   info.multiprocessor_count = prop.multiProcessorCount;
   return ok(info);
 }
 
-Result<std::uint64_t> device_total_memory(int) {
+Result<std::uint64_t> device_total_memory(int index) {
   size_t free_b = 0, total_b = 0;
-  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess)
+  DeviceScope scope(index);
+  if (scope.error() != cudaSuccess || cudaMemGetInfo(&free_b, &total_b) != cudaSuccess)
     return Error(ErrorCode::backend_failure, "cudaMemGetInfo failed");
   return ok(static_cast<std::uint64_t>(total_b));
 }
 
-Result<std::uint64_t> device_free_memory(int) {
+Result<std::uint64_t> device_free_memory(int index) {
   size_t free_b = 0, total_b = 0;
-  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess)
+  DeviceScope scope(index);
+  if (scope.error() != cudaSuccess || cudaMemGetInfo(&free_b, &total_b) != cudaSuccess)
     return Error(ErrorCode::backend_failure, "cudaMemGetInfo failed");
   return ok(static_cast<std::uint64_t>(free_b));
-}
-
-Status memcpy_cross(void* dst, const void* src, std::size_t bytes, cudaMemcpyKind kind) {
-  if (bytes == 0) return ok_status();
-  cudaError_t e = cudaMemcpy(dst, src, bytes, kind);
-  if (e != cudaSuccess) return Error(ErrorCode::backend_failure, std::string("cudaMemcpy: ") + cudaGetErrorString(e));
-  return ok_status();
 }
 
 Status device_sync() {
@@ -82,7 +95,7 @@ Status device_sync() {
 // ---------------------------------------------------------------------------
 CudaDeviceDomain::CudaDeviceDomain() {
   device_count_ = cuda_support::device_count();
-  if (device_count_ > 0) cudaGetDevice(&active_device_);
+  // active_device_ stays 0, the first device: the index the runtime serves.
   caps_.set(Capability::DIRECTLY_DMA_CAPABLE);
   caps_.set(Capability::HOST_READABLE);
   caps_.set(Capability::HOST_WRITABLE);
@@ -94,6 +107,7 @@ CudaDeviceDomain::CudaDeviceDomain() {
 
 CudaDeviceDomain::~CudaDeviceDomain() {
   if (device_count_ > 0) {
+    DeviceScope scope(active_device_);
     cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) { /* best effort on shutdown */ }
   }
@@ -102,16 +116,17 @@ CudaDeviceDomain::~CudaDeviceDomain() {
 Result<NativeAllocation> CudaDeviceDomain::allocate(std::uint64_t bytes, std::uint64_t alignment) {
   if (!cuda_support::available()) return Error(ErrorCode::device_unavailable, "no CUDA device");
   if (bytes == 0) return Error(ErrorCode::invalid_argument, "device allocation: zero size");
-  // cudaMalloc returns >=256-byte aligned memory.  Honour a reasonable cap.
   if (alignment > 4096) return Error(ErrorCode::alignment_error, "device allocation: alignment too large");
   if ((alignment != 0) && ((alignment & (alignment - 1)) != 0))
     return Error(ErrorCode::alignment_error, "device allocation: alignment not power-of-two");
-  if (cudaSetDevice(active_device_) != cudaSuccess)
-    return Error(ErrorCode::backend_failure, "cudaSetDevice failed");
+  DeviceScope scope(active_device_);
+  if (scope.error() != cudaSuccess) return select_failed(scope.error()).err();
+  const std::uint64_t extra = alignment > kNativeAlignment ? alignment : 0;
   void* p = nullptr;
-  cudaError_t e = cudaMalloc(&p, static_cast<std::size_t>(bytes));
+  cudaError_t e = cudaMalloc(&p, static_cast<std::size_t>(bytes + extra));
   if (e != cudaSuccess) return Error(ErrorCode::out_of_capacity, std::string("cudaMalloc: ") + cudaGetErrorString(e));
   NativeAllocation a;
+  if (extra) { a.state = std::make_shared<CudaBlock>(CudaBlock{p}); p = align_within(p, alignment); }
   a.pointer = p;
   a.host_map = nullptr;
   a.size = bytes;
@@ -125,7 +140,8 @@ Result<NativeAllocation> CudaDeviceDomain::allocate(std::uint64_t bytes, std::ui
 
 Result<std::uint64_t> CudaDeviceDomain::free(NativeAllocation& a) {
   if (!a.pointer) return Error(ErrorCode::invalid_argument, "device free: null pointer");
-  cudaError_t e = cudaFree(a.pointer);
+  DeviceScope scope(a.device.index);
+  cudaError_t e = cudaFree(block_of(a));
   if (e != cudaSuccess) return Error(ErrorCode::backend_failure, std::string("cudaFree: ") + cudaGetErrorString(e));
   const auto bytes = a.committed;
   a = NativeAllocation{};
@@ -136,19 +152,27 @@ Status CudaDeviceDomain::zero(NativeAllocation& a, std::uint64_t offset, std::ui
   if (!a.pointer) return Error(ErrorCode::state_invalid, "device zero: no backing");
   if (offset > a.committed || len > a.committed - offset)
     return Error(ErrorCode::bounds_error, "device zero: out of bounds");
+  DeviceScope scope(a.device.index);
+  if (scope.error() != cudaSuccess) return select_failed(scope.error());
   cudaError_t e = cudaMemset(static_cast<char*>(a.pointer) + offset, 0, static_cast<std::size_t>(len));
   if (e != cudaSuccess) return Error(ErrorCode::backend_failure, std::string("cudaMemset: ") + cudaGetErrorString(e));
   if (cudaDeviceSynchronize() != cudaSuccess) return Error(ErrorCode::backend_failure, "device zero sync failed");
   return ok_status();
 }
 
-Status CudaDeviceDomain::synchronize(NativeAllocation&) { return cuda_support::device_sync(); }
-Status CudaDeviceDomain::flush(NativeAllocation&) { return cuda_support::device_sync(); }
+Status CudaDeviceDomain::synchronize(NativeAllocation& a) {
+  DeviceScope scope(a.device.index);
+  if (scope.error() != cudaSuccess) return select_failed(scope.error());
+  return cuda_support::device_sync();
+}
+Status CudaDeviceDomain::flush(NativeAllocation& a) { return synchronize(a); }
 
 Status CudaDeviceDomain::verify(NativeAllocation& a, std::uint64_t offset, std::uint64_t len) {
   if (!a.pointer) return Error(ErrorCode::state_invalid, "device verify: no backing");
   if (offset > a.committed || len > a.committed - offset)
     return Error(ErrorCode::bounds_error, "device verify: out of bounds");
+  DeviceScope scope(a.device.index);
+  if (scope.error() != cudaSuccess) return select_failed(scope.error());
   cudaPointerAttributes attr{};
   cudaError_t e = cudaPointerGetAttributes(&attr, a.pointer);
   if (e != cudaSuccess) return Error(ErrorCode::integrity_failure, std::string("device verify: not a valid pointer: ") + cudaGetErrorString(e));
@@ -176,6 +200,8 @@ Status CudaDeviceDomain::copy_in_domain(NativeAllocation& dst, std::uint64_t dst
     return Error(ErrorCode::bounds_error, "device copy_in_domain: dst out of bounds");
   if (src_off > src.committed || len > src.committed - src_off)
     return Error(ErrorCode::bounds_error, "device copy_in_domain: src out of bounds");
+  DeviceScope scope(dst.device.index);
+  if (scope.error() != cudaSuccess) return select_failed(scope.error());
   cudaError_t e = cudaMemcpy(static_cast<char*>(dst.pointer) + dst_off,
                             static_cast<const char*>(src.pointer) + src_off,
                             static_cast<std::size_t>(len), cudaMemcpyDeviceToDevice);
@@ -187,7 +213,8 @@ Status CudaDeviceDomain::copy_in_domain(NativeAllocation& dst, std::uint64_t dst
 Result<CapacityInfo> CudaDeviceDomain::capacity() const {
   CapacityInfo ci;
   size_t free_b = 0, total_b = 0;
-  if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+  DeviceScope scope(active_device_);
+  if (scope.error() == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
     ci.total_capacity = total_b;
     ci.free = free_b;
   }
@@ -208,6 +235,7 @@ CudaPinnedDomain::CudaPinnedDomain() {
   caps_.set(Capability::ASYNC_COPYABLE);
 }
 CudaPinnedDomain::~CudaPinnedDomain() {
+  DeviceScope scope(0);
   cudaError_t e = cudaDeviceSynchronize();
   if (e != cudaSuccess) { /* best effort */ }
 }
@@ -215,10 +243,15 @@ CudaPinnedDomain::~CudaPinnedDomain() {
 Result<NativeAllocation> CudaPinnedDomain::allocate(std::uint64_t bytes, std::uint64_t alignment) {
   if (!cuda_support::available()) return Error(ErrorCode::device_unavailable, "no CUDA device");
   if (bytes == 0) return Error(ErrorCode::invalid_argument, "pinned allocation: zero size");
+  if ((alignment & (alignment - 1)) != 0) return Error(ErrorCode::alignment_error, "pinned allocation: alignment not power-of-two");
+  DeviceScope scope(0);
+  if (scope.error() != cudaSuccess) return select_failed(scope.error()).err();
+  const std::uint64_t extra = alignment > kNativeAlignment ? alignment : 0;
   void* p = nullptr;
-  cudaError_t e = cudaHostAlloc(&p, static_cast<std::size_t>(bytes), cudaHostAllocDefault);
+  cudaError_t e = cudaHostAlloc(&p, static_cast<std::size_t>(bytes + extra), cudaHostAllocDefault);
   if (e != cudaSuccess) return Error(ErrorCode::out_of_capacity, std::string("cudaHostAlloc: ") + cudaGetErrorString(e));
   NativeAllocation a;
+  if (extra) { a.state = std::make_shared<CudaBlock>(CudaBlock{p}); p = align_within(p, alignment); }
   a.pointer = p;
   a.host_map = p;
   a.size = bytes;
@@ -232,7 +265,7 @@ Result<NativeAllocation> CudaPinnedDomain::allocate(std::uint64_t bytes, std::ui
 
 Result<std::uint64_t> CudaPinnedDomain::free(NativeAllocation& a) {
   if (!a.pointer) return Error(ErrorCode::invalid_argument, "pinned free: null pointer");
-  cudaError_t e = cudaFreeHost(a.pointer);
+  cudaError_t e = cudaFreeHost(block_of(a));
   if (e != cudaSuccess) return Error(ErrorCode::backend_failure, std::string("cudaFreeHost: ") + cudaGetErrorString(e));
   const auto bytes = a.committed;
   a = NativeAllocation{};
@@ -245,8 +278,12 @@ Status CudaPinnedDomain::zero(NativeAllocation& a, std::uint64_t offset, std::ui
   std::memset(static_cast<char*>(a.host_map) + offset, 0, static_cast<std::size_t>(len));
   return ok_status();
 }
-Status CudaPinnedDomain::synchronize(NativeAllocation&) { return cuda_support::device_sync(); }
-Status CudaPinnedDomain::flush(NativeAllocation&) { return cuda_support::device_sync(); }
+Status CudaPinnedDomain::synchronize(NativeAllocation&) {
+  DeviceScope scope(0);
+  if (scope.error() != cudaSuccess) return select_failed(scope.error());
+  return cuda_support::device_sync();
+}
+Status CudaPinnedDomain::flush(NativeAllocation& a) { return synchronize(a); }
 Status CudaPinnedDomain::verify(NativeAllocation& a, std::uint64_t offset, std::uint64_t len) {
   if (!a.pointer) return Error(ErrorCode::state_invalid, "pinned verify: no backing");
   if (offset > a.committed || len > a.committed - offset)
@@ -270,7 +307,8 @@ Status CudaPinnedDomain::copy_in_domain(NativeAllocation& dst, std::uint64_t dst
 Result<CapacityInfo> CudaPinnedDomain::capacity() const {
   CapacityInfo ci;
   size_t free_b = 0, total_b = 0;
-  if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) ci.total_capacity = total_b;
+  DeviceScope scope(0);
+  if (scope.error() == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) ci.total_capacity = total_b;
   return ok(ci);
 }
 Result<std::uint64_t> CudaPinnedDomain::preferred_alignment() const { return ok(std::uint64_t{256}); }

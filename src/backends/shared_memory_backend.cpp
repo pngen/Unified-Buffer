@@ -101,6 +101,8 @@ Result<NativeAllocation> SharedMemoryDomain::allocate(std::uint64_t bytes, std::
 Result<std::uint64_t> SharedMemoryDomain::free(NativeAllocation& a) {
   if (!a.pointer) return Error(ErrorCode::invalid_argument, "shared free: null");
   const auto bytes = a.committed;
+  // An adopted view has no state of ours: the view itself is what is released.
+  if (!a.state && !UnmapViewOfFile(a.pointer)) return Error(ErrorCode::mapping_failure, "shared free: not a mapped view");
   a.state.reset();      // unmaps + closes
   a = NativeAllocation{};
   return ok(bytes);
@@ -134,6 +136,7 @@ Result<NativeAllocation> SharedMemoryDomain::import_handle(const std::string& na
   a.alignment = alignment ? alignment : 64;
   a.domain = MemoryDomain::SHARED_HOST;
   a.backend = BackendId::WIN_SHARED_FILE;
+  a.device = DeviceId{BackendId::WIN_SHARED_FILE, -1};
   a.state = st;
   return ok(std::move(a));
 }
@@ -141,7 +144,7 @@ Result<NativeAllocation> SharedMemoryDomain::import_handle(const std::string& na
 Result<NativeAllocation> SharedMemoryDomain::allocate(std::uint64_t, std::uint64_t) {
   return Error(ErrorCode::unsupported_domain, "shared memory: POSIX backend not compiled on this host");
 }
-Result<std::uint64_t> SharedMemoryDomain::free(NativeAllocation& a) { a.state.reset(); a = NativeAllocation{}; return ok(a.committed); }
+Result<std::uint64_t> SharedMemoryDomain::free(NativeAllocation& a) { const auto bytes = a.committed; a = NativeAllocation{}; return ok(bytes); }
 Result<std::string> SharedMemoryDomain::export_handle(const NativeAllocation&) const { return Error(ErrorCode::unsupported_capability, "shared export: unsupported"); }
 Result<NativeAllocation> SharedMemoryDomain::import_handle(const std::string&, std::uint64_t, std::uint64_t) const { return Error(ErrorCode::unsupported_capability, "shared import: unsupported"); }
 #endif

@@ -168,7 +168,7 @@ The runtime uses several distinct scopes of synchronization, chosen to bound con
 2. **Registry shared mutex (`registry_mtx_`)** — a `std::shared_mutex`. Lookups take a shared lock; registration and removal take a unique lock. This lets many concurrent lookups proceed in parallel.
 3. **Pool mutex (`pool_mtx_`)** — a plain `std::mutex` guarding the pool and the idle-byte/object accounting. Pool operations are short and centralized.
 4. **Namespace mutex (`ns_mtx_`)** — a `std::mutex` guarding namespace quota/committed/allocated/reserved accounting.
-5. **Telemetry and decision mutexes** — `telemetry_mtx_` and `dec_mtx_` guard the counters and the bounded decision log.
+5. **Telemetry** — the counters are atomics; `dec_mtx_` guards the bounded decision log.
 
 Lock ordering is deliberately shallow: per-control mutations do not hold registry or pool locks for their full lifetime, and pool/namespace accounting is done with dedicated locks rather than nesting per-control locks inside them. Cross-buffer coordination is via leases at the per-control level.
 
@@ -184,10 +184,10 @@ The runtime accounts committed/reserved/allocated bytes per namespace and per do
 The accounting states tracked per (namespace, domain) are `reserved`, `committed`, and `allocated`:
 
 - `reserve_amount` reserves bytes and fails with `out_of_capacity` (domain cap) or `quota_exceeded` (namespace quota).
-- `commit_amount` converts a reservation into committed plus allocated and updates the peak.
-- `checkout_amount` moves idle pooled bytes back into the allocated bucket.
+- `commit_amount` converts a reservation into committed plus allocated and updates the peak, the highest total committed over all namespaces and domains.
+- `checkout_amount` moves idle pooled bytes back into the allocated bucket. The pool is tried before a reservation is made, so a namespace at its quota can reuse what it released.
 - `release_amount` returns bytes to the allocated/committed pool (for a pooled free) or reduces committed (for a direct free).
-- `free_accounting` reduces both allocated and committed for a direct free.
+- `free_accounting` reduces both allocated and committed for a direct free; `release_idle` reduces committed when an idle pooled backing is freed.
 
 Byte counters drive the telemetry in `RuntimeStats` (host_bytes, pinned_host_bytes, device_bytes, shared_host_bytes, file_backed_bytes, peak, committed, and so on).
 
@@ -215,10 +215,10 @@ struct PoolSlot {
 };
 ```
 
-- `size_class_for` rounds a requested byte count up to the next power-of-two within `[min_class_size, max_class_size]` (defaults 4096 and 256 MiB).
-- `pool_take` pops a matching slot and records a hit; a miss increments `pool_misses`.
+- `size_class_for` rounds a requested byte count up to the smallest of `PoolConfig::size_classes` that fits, or without such a list to the next power-of-two within `[min_class_size, max_class_size]` (defaults 4096 and 256 MiB). A size without a class is not pooled.
+- `pool_take` pops a matching slot, preferring one the requesting namespace released itself. A slot that is used counts as a hit; otherwise `pool_misses` is incremented.
 - `pool_put` pushes a slot only if the pool is under `max_objects` and `max_idle_bytes`; otherwise it evicts (frees the backing directly) and counts an eviction.
-- A buffer is pool-eligible when pooling is enabled, its size is at least `min_class_size`, and its derived size class is at most `max_class_size`. Both fresh and pooled allocations set `pool_eligible`; a pooled allocation stays `pooled == true`.
+- A buffer is pool-eligible when pooling is enabled and its size has a class. Both fresh and pooled allocations set `pool_eligible`; a pooled allocation stays `pooled == true`.
 - Zeroing on reuse is governed by the namespace `ZeroingPolicy` (or a per-request override). `ZeroingPolicy::ON_CROSS_OWNER_REUSE` zeroes only when a slot is reused by a *different* namespace than its recorded `last_owner`.
 
 ---

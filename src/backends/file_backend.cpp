@@ -16,6 +16,40 @@
 
 namespace unified_buffer {
 
+#if defined(_WIN32)
+namespace {
+
+std::wstring decode(const std::string& s, UINT code_page, DWORD flags) {
+  const int n = MultiByteToWideChar(code_page, flags, s.data(), static_cast<int>(s.size()), nullptr, 0);
+  std::wstring w(n > 0 ? static_cast<std::size_t>(n) : 0, L'\0');
+  if (n > 0) MultiByteToWideChar(code_page, flags, s.data(), static_cast<int>(s.size()), w.data(), n);
+  return w;
+}
+
+std::string encode(const std::wstring& w, UINT code_page) {
+  const int n = WideCharToMultiByte(code_page, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+  std::string s(n > 0 ? static_cast<std::size_t>(n) : 0, '\0');
+  if (n > 0) WideCharToMultiByte(code_page, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+  return s;
+}
+
+// Paths are narrow strings in the interface (base directory, export handle).
+// They are read as UTF-8, and as the system code page where they are not UTF-8.
+std::wstring widen(const std::string& path) {
+  std::wstring w = decode(path, CP_UTF8, MB_ERR_INVALID_CHARS);
+  return w.empty() ? decode(path, CP_ACP, 0) : w;
+}
+
+// The system code page where it can hold the path, since that is what the narrow
+// file functions of other programs take, and UTF-8 where it cannot.
+std::string narrow(const std::wstring& path) {
+  std::string s = encode(path, CP_ACP);
+  return widen(s) == path ? s : encode(path, CP_UTF8);
+}
+
+}  // namespace
+#endif
+
 struct FileState {
   std::uint64_t size = 0;
   std::string path;
@@ -32,7 +66,7 @@ struct FileState {
     if (view) UnmapViewOfFile(view);
     if (mapping) CloseHandle(mapping);
     if (file) CloseHandle(file);
-    if (created && !exported) DeleteFileA(path.c_str());
+    if (created && !exported) DeleteFileW(widen(path).c_str());
   }
 #elif defined(__linux__)
   int fd = -1;
@@ -49,9 +83,9 @@ FileBackedDomain::FileBackedDomain(std::uint64_t cap, const std::string& base_di
 void FileBackedDomain::init() {
   if (base_dir_.empty()) {
 #if defined(_WIN32)
-    char tmp[MAX_PATH];
-    DWORD n = GetTempPathA(MAX_PATH, tmp);
-    if (n > 0) base_dir_ = std::string(tmp, n);
+    std::wstring tmp(GetTempPathW(0, nullptr), L'\0');
+    const DWORD n = GetTempPathW(static_cast<DWORD>(tmp.size()), tmp.data());
+    if (n > 0 && n < tmp.size()) { tmp.resize(n); base_dir_ = narrow(tmp); }
     else base_dir_ = ".";
 #else
     const char* t = getenv("TMPDIR"); if (!t) t = "/tmp";
@@ -78,20 +112,26 @@ Result<NativeAllocation> FileBackedDomain::allocate(std::uint64_t bytes, std::ui
   // reused: it can be a buffer someone persisted or still has mapped.
   std::string path;
   HANDLE f = INVALID_HANDLE_VALUE;
+  int denied = 0;
   for (;;) {
     path = base_dir_ + "\\ubf_" + std::to_string(file_counter()) + ".bin";
-    f = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+    f = CreateFileW(widen(path).c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                     CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f != INVALID_HANDLE_VALUE) break;
-    if (GetLastError() != ERROR_FILE_EXISTS) return Error(ErrorCode::backend_failure, "file alloc: CreateFile failed");
+    const DWORD why = GetLastError();
+    if (why == ERROR_FILE_EXISTS) continue;
+    // A name whose file is just being deleted by another process is refused,
+    // which looks the same as a directory without write permission.
+    if ((why == ERROR_ACCESS_DENIED || why == ERROR_SHARING_VIOLATION) && ++denied < 16) continue;
+    return Error(ErrorCode::backend_failure, "file alloc: CreateFile failed (error " + std::to_string(why) + ")");
   }
   LARGE_INTEGER sz; sz.QuadPart = static_cast<LONGLONG>(bytes);
-  if (!SetFilePointerEx(f, sz, nullptr, FILE_BEGIN)) { CloseHandle(f); DeleteFileA(path.c_str()); return Error(ErrorCode::backend_failure, "file alloc: seek failed"); }
-  if (!SetEndOfFile(f)) { CloseHandle(f); DeleteFileA(path.c_str()); return Error(ErrorCode::out_of_capacity, "file alloc: truncate failed"); }
-  HANDLE m = CreateFileMappingA(f, nullptr, PAGE_READWRITE, 0, 0, nullptr);
-  if (!m) { CloseHandle(f); DeleteFileA(path.c_str()); return Error(ErrorCode::mapping_failure, "file alloc: CreateFileMapping failed"); }
+  if (!SetFilePointerEx(f, sz, nullptr, FILE_BEGIN)) { CloseHandle(f); DeleteFileW(widen(path).c_str()); return Error(ErrorCode::backend_failure, "file alloc: seek failed"); }
+  if (!SetEndOfFile(f)) { CloseHandle(f); DeleteFileW(widen(path).c_str()); return Error(ErrorCode::out_of_capacity, "file alloc: truncate failed"); }
+  HANDLE m = CreateFileMappingW(f, nullptr, PAGE_READWRITE, 0, 0, nullptr);
+  if (!m) { CloseHandle(f); DeleteFileW(widen(path).c_str()); return Error(ErrorCode::mapping_failure, "file alloc: CreateFileMapping failed"); }
   void* view = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, bytes);
-  if (!view) { CloseHandle(m); CloseHandle(f); DeleteFileA(path.c_str()); return Error(ErrorCode::mapping_failure, "file alloc: MapViewOfFile failed"); }
+  if (!view) { CloseHandle(m); CloseHandle(f); DeleteFileW(widen(path).c_str()); return Error(ErrorCode::mapping_failure, "file alloc: MapViewOfFile failed"); }
   auto st = std::make_shared<FileState>();
   st->file = f; st->mapping = m; st->view = view; st->size = bytes; st->path = path; st->created = true;
   NativeAllocation a;
@@ -106,6 +146,8 @@ Result<NativeAllocation> FileBackedDomain::allocate(std::uint64_t bytes, std::ui
 Result<std::uint64_t> FileBackedDomain::free(NativeAllocation& a) {
   if (!a.pointer) return Error(ErrorCode::invalid_argument, "file free: null");
   const auto bytes = a.committed;
+  // An adopted view has no state of ours: the view itself is what is released.
+  if (!a.state && !UnmapViewOfFile(a.pointer)) return Error(ErrorCode::mapping_failure, "file free: not a mapped view");
   a.state.reset();
   a = NativeAllocation{};
   return ok(bytes);
@@ -134,12 +176,12 @@ Result<NativeAllocation> FileBackedDomain::import_handle(const std::string& path
   if (path.find("\\..\\") != std::string::npos || path.find("..") != std::string::npos)
     return Error(ErrorCode::import_failure, "file import: traversal rejected");
   if (!path_is_beneath(base_dir_, path)) return Error(ErrorCode::import_failure, "file import: outside base dir");
-  HANDLE f = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+  HANDLE f = CreateFileW(widen(path).c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (f == INVALID_HANDLE_VALUE) return Error(ErrorCode::import_failure, "file import: open failed");
   LARGE_INTEGER fs; if (!GetFileSizeEx(f, &fs)) { CloseHandle(f); return Error(ErrorCode::import_failure, "file import: stat failed"); }
   if (static_cast<std::uint64_t>(fs.QuadPart) < size) { CloseHandle(f); return Error(ErrorCode::import_failure, "file import: file too small"); }
-  HANDLE m = CreateFileMappingA(f, nullptr, PAGE_READWRITE, 0, 0, nullptr);
+  HANDLE m = CreateFileMappingW(f, nullptr, PAGE_READWRITE, 0, 0, nullptr);
   if (!m) { CloseHandle(f); return Error(ErrorCode::mapping_failure, "file import: mapping failed"); }
   void* view = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, size);
   if (!view) { CloseHandle(m); CloseHandle(f); return Error(ErrorCode::mapping_failure, "file import: map view failed"); }
@@ -149,13 +191,14 @@ Result<NativeAllocation> FileBackedDomain::import_handle(const std::string& path
   a.pointer = view; a.host_map = view; a.size = size; a.committed = size;
   a.alignment = alignment ? alignment : 64;
   a.domain = MemoryDomain::MMAP_STORAGE; a.backend = BackendId::FILE_BACKED; a.state = st;
+  a.device = DeviceId{BackendId::FILE_BACKED, -1};
   return ok(std::move(a));
 }
 #else
 Result<NativeAllocation> FileBackedDomain::allocate(std::uint64_t, std::uint64_t) {
   return Error(ErrorCode::unsupported_domain, "file-backend: POSIX backend not compiled on this host");
 }
-Result<std::uint64_t> FileBackedDomain::free(NativeAllocation& a) { a.state.reset(); a = NativeAllocation{}; return ok(a.committed); }
+Result<std::uint64_t> FileBackedDomain::free(NativeAllocation& a) { const auto bytes = a.committed; a = NativeAllocation{}; return ok(bytes); }
 Result<std::string> FileBackedDomain::export_handle(const NativeAllocation&) const { return Error(ErrorCode::unsupported_capability, "file export: unsupported"); }
 Result<NativeAllocation> FileBackedDomain::import_handle(const std::string&, std::uint64_t, std::uint64_t) const { return Error(ErrorCode::unsupported_capability, "file import: unsupported"); }
 #endif

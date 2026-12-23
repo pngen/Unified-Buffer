@@ -57,7 +57,8 @@ Result<std::vector<BackendInfo>> RuntimeImpl::backends_info() const {
     bi.name = std::string(to_string(id));
     bi.enabled = enabled;
     bi.domains = std::move(doms);
-    for (auto d : bi.domains) if (domain(d)) bi.capabilities = domain_caps(d);
+    // A backend can do what any of its domains can.
+    for (auto d : bi.domains) for (Capability c : domain_caps(d).enabled()) bi.capabilities.set(c);
     out.push_back(bi);
   };
   add(BackendId::HOST_MALLOC, domain_enabled(MemoryDomain::HOST), {MemoryDomain::HOST});

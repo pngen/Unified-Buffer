@@ -1,16 +1,20 @@
 #include "internal.hpp"
 #include <cstring>
 #ifdef UNIFIED_BUFFER_HAS_CUDA
-#include <cuda_runtime.h>
+#include "cuda_scope.hpp"
 #endif
 
 namespace unified_buffer {
 namespace internal {
 
-Status copy_memory(void* dst, const void* src, std::uint64_t len, bool dst_is_device, bool src_is_device) {
+Status copy_memory(void* dst, const void* src, std::uint64_t len, int dst_device, int src_device) {
   if (len == 0) return ok_status();
 #ifdef UNIFIED_BUFFER_HAS_CUDA
+  const bool dst_is_device = dst_device != kHostSide;
+  const bool src_is_device = src_device != kHostSide;
   if (dst_is_device || src_is_device) {
+    DeviceScope scope(dst_is_device ? dst_device : src_device);
+    if (scope.error() != cudaSuccess) return Error(ErrorCode::backend_failure, std::string("cudaSetDevice: ") + cudaGetErrorString(scope.error()));
     cudaMemcpyKind kind;
     if (dst_is_device && src_is_device) kind = cudaMemcpyDeviceToDevice;
     else if (dst_is_device && !src_is_device) kind = cudaMemcpyHostToDevice;
@@ -21,9 +25,9 @@ Status copy_memory(void* dst, const void* src, std::uint64_t len, bool dst_is_de
     return ok_status();
   }
 #else
-  (void)dst_is_device; (void)src_is_device;
+  (void)dst_device; (void)src_device;
 #endif
-  std::memcpy(dst, src, static_cast<std::size_t>(len));
+  std::memmove(dst, src, static_cast<std::size_t>(len));  // a buffer may be copied onto itself
   return ok_status();
 }
 

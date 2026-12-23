@@ -69,7 +69,7 @@ Notes on `wrap_external`:
 - The destination domain must be enabled, else `unsupported_domain`.
 - The buffer is registered in the **default namespace** (`kDefaultNamespace`).
 - `zero_on_alloc` and `pooled` are both forced to `false`: an external buffer is never zeroed or pooled by the runtime.
-- Alignment defaults to `64` if not provided.
+- Alignment defaults to `64` if not provided. A stated alignment must be a power of two that the pointer has, else `alignment_error`.
 - The pointer becomes both the `NativeAllocation::pointer` and `host_map` for CPU-accessible domains.
 
 ### 3. Import (`Runtime::import`)
@@ -109,6 +109,8 @@ runtime never frees, reuses, or re-pools borrowed memory.
 - **`SHARED`** means the buffer wraps a shared handle (for example, an external handle wrapper). At finalization the
   runtime releases the backing through the domain `free`, which in the shared/file backends releases the mapping/file
   handle. The wrapper is expected to keep the same lifetime intent.
+- For `SHARED_HOST` and `MMAP_STORAGE` the pointer handed over is the start of a mapped view, which is unmapped. Handles
+  to the mapping object or the file stay with the caller.
 
 Both adopt and shared end with the runtime freeing the backing; the distinction is the caller intent. `ADOPT` is
 "I hand you this and you own it"; `SHARED` is "we share it and you hold a handle you must eventually free".

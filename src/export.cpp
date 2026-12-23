@@ -45,7 +45,7 @@ Result<ExportDescriptor> RuntimeImpl::export_descriptor(Control& ctl) {
   if (!dom) return Error(ErrorCode::unsupported_domain, "export: domain disabled");
   if (r.domain == MemoryDomain::SHARED_HOST || r.domain == MemoryDomain::MMAP_STORAGE) {
     auto h = dom->export_handle(r.backing);
-    if (!h.ok()) return Error(h.error());
+    if (!h.ok()) return h.err();
     d.handle_kind = (r.domain == MemoryDomain::SHARED_HOST) ? "shared" : "file";
     d.handle = h.value();
   } else {
@@ -83,12 +83,10 @@ Result<std::shared_ptr<Control>> RuntimeImpl::import_descriptor(const ExportDesc
   rec.generation = 1;
   rec.ns = ns;
   rec.domain = desc.domain;
-  rec.backend = desc.backend;
-  rec.device = desc.device;
   rec.size = desc.size;
   rec.committed = desc.size;
   rec.alignment = desc.alignment ? desc.alignment : 64;
-  rec.access = desc.access;
+  rec.access = desc.writable ? desc.access : AccessMode::READ;
   rec.ownership = Ownership::IMPORTED;
   rec.label = label;
   rec.created_epoch = now_epoch_ms();
@@ -99,10 +97,14 @@ Result<std::shared_ptr<Control>> RuntimeImpl::import_descriptor(const ExportDesc
   if (desc.domain == MemoryDomain::SHARED_HOST || desc.domain == MemoryDomain::MMAP_STORAGE) {
     auto* dom = domain(desc.domain);
     if (!dom) return Error(ErrorCode::unsupported_domain, "import: domain disabled");
-    auto alloc = dom->import_handle(desc.handle, desc.size, desc.alignment ? desc.alignment : 64);
-    if (!alloc.ok()) return Error(alloc.error());
+    // Both name the memory opened here, not whatever the descriptor says.
+    rec.backend = dom->backend();
+    rec.device = DeviceId{rec.backend, -1};
+    auto alloc = dom->import_handle(desc.handle, desc.size, rec.alignment);
+    if (!alloc.ok()) return alloc.err();
     auto na = std::move(alloc.value());
     if (na.committed < desc.size) return Error(ErrorCode::import_failure, "import: segment smaller than declared");
+    if (reinterpret_cast<std::uintptr_t>(na.pointer) % rec.alignment != 0) return Error(ErrorCode::import_failure, "import: segment does not have the declared alignment");
     rec.backing = std::move(na);
     // Content integrity: verify metadata CRC and, for file/shared buffers,
     // perform a lightweight content probe.
@@ -121,6 +123,19 @@ Result<std::shared_ptr<Control>> RuntimeImpl::import_descriptor(const ExportDesc
   if (desc.handle_kind == "local") {
     auto ctl = lookup(desc.buffer_id, desc.generation);
     if (!ctl.ok()) return Error(ErrorCode::import_failure, "import: local descriptor from a different runtime; host import requires shared memory");
+    // The descriptor is only a claim: the buffer itself says whether it was
+    // exported and which namespace it belongs to.
+    bool exported = false;
+    NamespaceId owner = ns;
+    {
+      std::lock_guard<std::mutex> lk(ctl.value()->mtx);
+      exported = ctl.value()->rec.exported;
+      owner = ctl.value()->rec.ns;
+    }
+    if (!exported || owner != ns) {
+      drop_ref(ctl.value().get());
+      return Error(ErrorCode::permission_failure, exported ? "import: cross-namespace import not authorized" : "import: buffer was not exported");
+    }
     ++telem_.import_count;
     return ctl;
   }

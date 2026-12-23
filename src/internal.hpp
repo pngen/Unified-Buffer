@@ -14,6 +14,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <unordered_map>
 #include <vector>
@@ -56,6 +57,8 @@ struct Record {
   std::uint64_t created_epoch = 0;
   std::string label;
   std::uint32_t meta_crc = 0;
+  // The request's own zeroing policy, if it named one (else the namespace's).
+  std::optional<ZeroingPolicy> zeroing;
 };
 
 // Per-buffer mutable metadata.  `mtx` serializes mutation of a single buffer.
@@ -70,6 +73,7 @@ struct Control : std::enable_shared_from_this<Control> {
   int read_leases = 0;
   int write_leases = 0;
   int exclusive_leases = 0;
+  int view_count = 0;
   bool pool_eligible = false;
 };
 
@@ -111,7 +115,15 @@ struct PoolKeyHash {
 
 std::uint64_t now_epoch_ms();
 std::uint32_t meta_crc_of(const Record& r);
-Status copy_memory(void* dst, const void* src, std::uint64_t len, bool dst_is_device, bool src_is_device);
+// `dst_device` / `src_device` name the CUDA device that holds each side, or
+// kHostSide for memory the CPU addresses.
+inline constexpr int kHostSide = -1;
+Status copy_memory(void* dst, const void* src, std::uint64_t len, int dst_device, int src_device);
+// The device argument of copy_memory for a buffer's own side.
+inline int copy_side(const Record& r) {
+  if (r.domain != MemoryDomain::DEVICE) return kHostSide;
+  return r.device.index >= 0 ? r.device.index : 0;
+}
 
 
 }  // namespace internal
@@ -136,12 +148,15 @@ class RuntimeImpl : public std::enable_shared_from_this<RuntimeImpl> {
   Result<std::vector<BackendInfo>> backends_info() const;
   Result<std::vector<DeviceInfo>> devices_info() const;
   Result<std::vector<DomainInfo>> domains_info() const;
+  // A control that is registered, wrapped, imported or looked up comes with one
+  // reference taken for the handle the caller builds from it.
   std::shared_ptr<Control> register_control(Record rec);
   Result<std::shared_ptr<Control>> wrap_external(const ExternalMemoryDesc& desc);
-  Result<std::shared_ptr<Control>> migrate(const std::shared_ptr<Control>& src, MemoryDomain target);
-  void retain(Control* c);
+  Result<std::shared_ptr<Control>> migrate(const std::shared_ptr<Control>& src, BufferGeneration gen, MemoryDomain target);
+  void retain(Control* c);         // the caller already holds a reference
+  bool try_retain(Control* c);     // false once the last reference is gone
   void drop_ref(Control* c);
-  void finalize(Control* c, bool return_to_pool);
+  void finalize(Control* c);
   Status finalize_by_id(BufferId id);
   Result<std::shared_ptr<Control>> lookup(BufferId id, BufferGeneration expect_gen);
 
@@ -157,14 +172,15 @@ class RuntimeImpl : public std::enable_shared_from_this<RuntimeImpl> {
   const Capabilities& domain_caps(MemoryDomain d) const;
   Result<std::uint64_t> capacity_for(MemoryDomain d) const;
 
-  Status create_namespace(const NamespaceConfig& cfg);
+  Result<NamespaceId> create_namespace(const NamespaceConfig& cfg);
   std::optional<NamespaceConfig> namespace_info(NamespaceId id) const;
   Status reserve_amount(NamespaceId ns, MemoryDomain d, std::uint64_t bytes);
   Status commit_amount(NamespaceId ns, MemoryDomain d, std::uint64_t bytes);
   void unreserve_amount(NamespaceId ns, MemoryDomain d, std::uint64_t bytes);
-  Status checkout_amount(NamespaceId ns, NamespaceId previous_owner, MemoryDomain d, std::uint64_t reserved, std::uint64_t bytes);
+  Status checkout_amount(NamespaceId ns, NamespaceId previous_owner, MemoryDomain d, std::uint64_t bytes);
   void release_amount(NamespaceId ns, MemoryDomain d, std::uint64_t bytes, bool pooled);
   void free_accounting(NamespaceId ns, MemoryDomain d, std::uint64_t bytes);
+  void release_idle(NamespaceId ns, MemoryDomain d, std::uint64_t bytes);
   Status reserve_count(NamespaceId ns);
   void release_count(NamespaceId ns);
 
@@ -172,41 +188,53 @@ class RuntimeImpl : public std::enable_shared_from_this<RuntimeImpl> {
   Status set_state(Control* ctl, BufferState to);
   Status transition(Control* ctl, BufferState to);
 
+  // A statistics counter: threads count under different locks, or none.
+  class Counter {
+   public:
+    Counter(std::uint64_t v = 0) : v_(v) {}
+    Counter(const Counter& o) : v_(o.v_.load(std::memory_order_relaxed)) {}
+    Counter& operator=(const Counter& o) { v_.store(o.v_.load(std::memory_order_relaxed), std::memory_order_relaxed); return *this; }
+    Counter& operator++() { v_.fetch_add(1, std::memory_order_relaxed); return *this; }
+    Counter& operator+=(std::uint64_t n) { v_.fetch_add(n, std::memory_order_relaxed); return *this; }
+    operator std::uint64_t() const { return v_.load(std::memory_order_relaxed); }
+   private:
+    std::atomic<std::uint64_t> v_;
+  };
   struct Telemetry {
-    std::uint64_t active_buffers = 0;
-    std::uint64_t total_allocations = 0;
-    std::uint64_t total_frees = 0;
-    std::uint64_t failed_allocations = 0;
-    std::uint64_t bytes_requested = 0;
-    std::uint64_t bytes_committed = 0;
-    std::uint64_t peak_bytes = 0;
-    std::uint64_t host_bytes = 0;
-    std::uint64_t pinned_host_bytes = 0;
-    std::uint64_t device_bytes = 0;
-    std::uint64_t shared_host_bytes = 0;
-    std::uint64_t file_backed_bytes = 0;
-    std::uint64_t reservations = 0;
-    std::uint64_t reservation_failures = 0;
-    std::uint64_t pool_hits = 0;
-    std::uint64_t pool_misses = 0;
-    std::uint64_t pool_evictions = 0;
-    std::uint64_t pooled_bytes = 0;
-    std::uint64_t idle_pooled_bytes = 0;
-    std::uint64_t export_count = 0;
-    std::uint64_t import_count = 0;
-    std::uint64_t copy_count = 0;
-    std::uint64_t bytes_copied = 0;
-    std::uint64_t migration_count = 0;
-    std::uint64_t zero_count = 0;
-    std::uint64_t integrity_checks = 0;
-    std::uint64_t integrity_failures = 0;
-    std::uint64_t stale_handle_rejections = 0;
-    std::uint64_t stale_generation_rejections = 0;
-    std::uint64_t quota_rejections = 0;
-    std::uint64_t lease_conflicts = 0;
-    std::uint64_t outstanding_allocations = 0;
-    std::uint64_t map_count = 0;
-    std::uint64_t unmap_count = 0;
+    Counter active_buffers;
+    Counter total_allocations;
+    Counter total_frees;
+    Counter failed_allocations;
+    Counter bytes_requested;
+    Counter bytes_committed;
+    Counter peak_bytes;
+    Counter host_bytes;
+    Counter pinned_host_bytes;
+    Counter device_bytes;
+    Counter shared_host_bytes;
+    Counter file_backed_bytes;
+    Counter reservations;
+    Counter reservation_failures;
+    Counter pool_hits;
+    Counter pool_misses;
+    Counter pool_evictions;
+    Counter pooled_bytes;
+    Counter idle_pooled_bytes;
+    Counter export_count;
+    Counter import_count;
+    Counter copy_count;
+    Counter bytes_copied;
+    Counter migration_count;
+    Counter zero_count;
+    Counter integrity_checks;
+    Counter integrity_failures;
+    Counter stale_handle_rejections;
+    Counter stale_generation_rejections;
+    Counter quota_rejections;
+    Counter lease_conflicts;
+    Counter outstanding_allocations;
+    Counter map_count;
+    Counter unmap_count;
   };
   Telemetry telemetry() const;
   void note(const char* event, const std::string& detail);
@@ -226,7 +254,8 @@ class RuntimeImpl : public std::enable_shared_from_this<RuntimeImpl> {
   std::uint64_t cap_for(MemoryDomain d) const;
   std::uint64_t config_cap(MemoryDomain d) const;
   std::uint64_t domain_quota(NamespaceId ns, MemoryDomain d) const;
-  void update_peak(std::uint64_t committed);
+  void uncommit(NamespaceId ns, MemoryDomain d, std::uint64_t bytes);
+  ZeroingPolicy zeroing_for(const Record& rec) const;
   Status validate_request(const AllocationRequest& req, std::uint64_t& alignment, std::uint64_t& class_size);
 
   RuntimeConfig cfg;
@@ -247,13 +276,12 @@ class RuntimeImpl : public std::enable_shared_from_this<RuntimeImpl> {
   std::unordered_map<NamespaceId, std::unordered_map<MemoryDomain, std::uint64_t>> ns_committed_;
   std::unordered_map<NamespaceId, std::unordered_map<MemoryDomain, std::uint64_t>> ns_reserved_;
   std::unordered_map<NamespaceId, std::unordered_map<MemoryDomain, std::uint64_t>> ns_allocated_;
-  std::unordered_map<MemoryDomain, std::uint64_t> pool_idle_by_domain_;
   std::unordered_map<NamespaceId, std::uint64_t> ns_allocs_;
   std::atomic<std::uint64_t> id_counter_{0};
   std::uint64_t id_seed_ = 0;
   std::uint64_t epoch_ = 0;
-  std::uint64_t peak_committed_ = 0;
-  mutable std::mutex telemetry_mtx_;
+  std::uint64_t total_committed_ = 0;  // over all namespaces and domains; ns_mtx_
+  std::uint64_t peak_committed_ = 0;   // its highest value; ns_mtx_
   Telemetry telem_;
   std::deque<std::pair<std::string, std::string>> dec_;
   mutable std::mutex dec_mtx_;

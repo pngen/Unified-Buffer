@@ -17,6 +17,10 @@ tests/
 ├── test_failure_injection.cpp  # reservation rollback on capacity, migration failure preserves source
 ├── test_ipc_process.cpp   # real two-process shared-memory import/verify (spawns a child process)
 ├── test_property.cpp      # 6000-step random op sequence asserting invariants + baseline accounting
+├── test_regressions.cpp   # accounting across namespaces, ownership, export and backend name handling
+├── test_resilience.cpp    # shutdown order, pool/quota accounting, access rules, migration against addresses
+│                          #   in use, statistics under concurrency, import checks, CUDA alignment
+├── test_cli.cpp           # the unified-buffer program: exit codes, argument checking, the shell
 └── test_adversarial.cpp   # double-free, invalid requests, forged/oversized descriptors, path traversal,
                            #   cross-namespace import, write-of-read-only, bounds/overflow
 ```
@@ -167,7 +171,7 @@ The tests verify the invariants documented in [DESIGN.md](DESIGN.md#invariants).
 - **Generation:** creation at `1`; any stale generation is rejected; migration bumps the generation exactly once.
 - **Ownership:** a buffer has one, unambiguous `Ownership`; borrowed memory is never freed; no-double-free holds.
 - **Capacity/reservation:** an allocation never exceeds a cap or quota; reservation/commit is symmetric on every path.
-- **Leases:** `READ` coexist; `WRITE` and `EXCLUSIVE` exclude all others; migration is refused under a write/exclusive lease.
+- **Leases:** `READ` coexist; `WRITE` and `EXCLUSIVE` exclude all others; migration is refused under any lease, map, or view.
 - **Mapping:** `map` of a `DEVICE` buffer fails; the last map of a `MAPPED` buffer returns it to `ALLOCATED`.
 - **Pool:** a pooled slot only returns to a compatible key; pool size is bounded; cross-owner reuse is zeroed when required.
 - **Migration:** destination is verified before the source is released; the buffer is `pool_eligible = false` afterwards.

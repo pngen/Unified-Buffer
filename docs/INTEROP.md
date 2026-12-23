@@ -188,7 +188,10 @@ Before an imported buffer is accepted, `import` validates (see also [OWNERSHIP.m
 - `alignment` is a power of two if set, else `import_failure`.
 - The **target namespace** must exist, the **source namespace** must allow import, the target must allow import, and a
   **cross-namespace** import (`desc.ns != ns`) is refused with `permission_failure`.
-- For shared/file domains, the imported segment `committed >= size`, else `import_failure`.
+- For shared/file domains, the imported segment `committed >= size` and mapped at the declared alignment, else
+  `import_failure`. Backend and device are taken from the opened segment, not from the descriptor.
+- For a `"local"` descriptor, the buffer must really have been exported and belong to the target namespace, else
+  `permission_failure`.
 - The metadata `integrity_crc` is compared, but a mismatch is recorded (not rejected) because a freshly minted id in a new
   runtime legitimately differs.
 

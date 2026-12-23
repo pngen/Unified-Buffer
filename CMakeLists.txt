@@ -38,6 +38,8 @@ file(GLOB_RECURSE UNIFIED_BUFFER_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURC
 
 add_library(unified_buffer STATIC ${UNIFIED_BUFFER_SOURCES})
 add_library(UnifiedBuffer::unified_buffer ALIAS unified_buffer)
+# The public headers need C++20; this carries over to users of the installed package.
+target_compile_features(unified_buffer PUBLIC cxx_std_20)
 target_include_directories(unified_buffer PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
@@ -48,8 +50,6 @@ target_compile_definitions(unified_buffer PUBLIC
 if(UB_HAS_CUDA)
   target_compile_definitions(unified_buffer PUBLIC UNIFIED_BUFFER_HAS_CUDA=1)
   target_link_libraries(unified_buffer PRIVATE CUDA::cudart)
-  target_include_directories(unified_buffer PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
-  target_include_directories(unified_buffer PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
 endif()
 
 add_executable(unified-buffer cli/main.cpp)

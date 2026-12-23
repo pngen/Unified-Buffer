@@ -42,7 +42,7 @@ not on the row is rejected with `ErrorCode::lifecycle_violation`.
 | `RESERVED` | `ALLOCATED`, `RELEASED`, `FAILED`, `INVALID` |
 | `ALLOCATED` | `MAPPED`, `COPYING`, `IN_USE`, `EXPORTING`, `RELEASING`, `MIGRATING`, `RELEASED`, `FAILED`, `INVALID` |
 | `MAPPED` | `ALLOCATED`, `IN_USE`, `COPYING`, `RELEASING`, `RELEASED`, `FAILED`, `INVALID` |
-| `IN_USE` | `ALLOCATED`, `COPYING`, `RELEASING`, `RELEASED`, `FAILED`, `INVALID` |
+| `IN_USE` | `ALLOCATED`, `MAPPED`, `COPYING`, `RELEASING`, `RELEASED`, `FAILED`, `INVALID` |
 | `EXPORTING` | `EXPORTED`, `ALLOCATED`, `FAILED` |
 | `EXPORTED` | `ALLOCATED`, `RELEASED`, `FAILED` |
 | `IMPORTING` | `IMPORTED`, `FAILED`, `INVALID` |
@@ -78,10 +78,10 @@ illegal move. The direct assignments in 1.0.0 are:
 | `allocate_record` | `ALLOCATED` | Fresh allocation becomes live. |
 | `wrap_external` | `ALLOCATED` | External wrap becomes live. |
 | `import_descriptor` | `IMPORTED` | Imported buffer starts as imported. |
-| `map` | `MAPPED` | Only if `valid_transition` from the current state to `MAPPED` passes; otherwise state is left as is. |
+| `map` | `MAPPED` | When starting from `ALLOCATED`; otherwise the state is left as is. |
 | `acquire_read` / `acquire_write` / `acquire_exclusive` | `IN_USE` | When starting from `ALLOCATED` (and `MAPPED` for write/exclusive). |
-| lease release (last lease cleared) | `ALLOCATED` | When `IN_USE` and no leases remain. |
-| `BufferMap::release` (last map cleared) | `ALLOCATED` | When `MAPPED` and `map_count` reaches zero. |
+| lease release (last lease cleared) | `ALLOCATED` | When `IN_USE` and no leases remain; `MAPPED` if a map is still active. |
+| `BufferMap::release` (last map cleared) | `ALLOCATED` | When `MAPPED` and `map_count` reaches zero; `IN_USE` if a read lease is still active. |
 | `migrate` (after success) | `ALLOCATED` | The migrated buffer is re-live with a bumped generation. |
 | `finalize` | `RELEASED` | The buffer is finalized; the registry entry is erased. |
 
@@ -135,18 +135,14 @@ finalizer thread.
 `Runtime::shutdown()` (also called by the `Runtime` destructor and `RuntimeImpl::~RuntimeImpl`) is idempotent:
 
 1. It atomically exchanges the `closed_` flag to `true`; if already closed, it returns immediately.
-2. It snapshots every registered control block under the registry lock and calls `finalize(ctl, true)` for each
-   (returning eligible buffers to the pool).
-3. It trims the pool to zero (`pool_trim_to_zero`), freeing any remaining pooled backing.
-4. It resets each backend (`cuda_device_`, `cuda_pinned_`, `shared_`, `file_`, `host_`).
+2. It trims the pool to zero (`pool_trim_to_zero`), freeing every idle backing. From here on the pool accepts nothing.
 
 After `shutdown()`, `Runtime::closed()` returns `true`, and any subsequent allocate/import/migrate returns
 `ErrorCode::closed`. Existing `BufferHandle` objects that were already created are still valid (they hold a shared_ptr to
-the implementation, which stays alive), but live buffers at shutdown are finalized.
+the implementation, which stays alive together with its backends).
 
-Note: `shutdown()` returns to the pool any buffers that have references still outstanding; the finalization only frees or
-returns the backing, and the handles' own destructors will later drop their reference without re-freeing (the `finalized`
-flag is already set).
+Note: a buffer that is still referenced at shutdown keeps its memory until its last handle, lease, map, or view is gone.
+It is finalized then, and its backing is freed rather than pooled.
 
 ---
 
@@ -169,6 +165,9 @@ Returned when:
 Returned when the handle's stored `buffer_generation` differs from the buffer's current `Record::generation`. The only
 operation in 1.0.0 that advances a generation is **migration**. After a migration, any handle that still holds the old
 generation is rejected with `stale_generation`.
+
+A migration frees the old backing, so it is refused while something may still use its address: `lease_conflict` while any
+lease is held, `resource_busy` while the buffer is mapped or viewed.
 
 ### Where this is enforced
 

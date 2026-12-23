@@ -224,8 +224,8 @@ The following invariants hold across the runtime. They are the properties the de
 
 ### Lease invariant
 15. `READ` leases may coexist; `WRITE` and `EXCLUSIVE` leases require no other active lease of any kind (`lease_conflict` otherwise).
-16. A migration is refused while a `WRITE` or `EXCLUSIVE` lease is held (`lease_conflict`).
-17. Releasing the last lease of an `IN_USE` buffer returns it to `ALLOCATED`.
+16. A migration is refused while any lease is held (`lease_conflict`) and while the buffer is mapped or viewed (`resource_busy`).
+17. Releasing the last lease of an `IN_USE` buffer returns it to `ALLOCATED`, or to `MAPPED` while a map is active.
 
 ### Mapping invariant
 18. `map` of a `DEVICE` buffer fails with `unsupported_capability` (device memory is not CPU-mappable).
@@ -239,6 +239,6 @@ The following invariants hold across the runtime. They are the properties the de
 24. `pool_trim` frees every idle slot; `pool_trim_to_zero` is used on shutdown.
 
 ### Migration invariant
-25. Migration requires no `WRITE` or `EXCLUSIVE` lease, a non-`RELEASED` / `INVALID` state, and an enabled target domain.
+25. Migration requires that no lease, map, or view is active, a non-`RELEASED` / `INVALID` state, and an enabled target domain.
 26. Migration copies the smaller of the source/destination committed sizes; destination is verified before the source is released.
 27. After migration, the buffer is `pool_eligible = false` and `pooled = false`; the old backing is freed and old-domain accounting is released.

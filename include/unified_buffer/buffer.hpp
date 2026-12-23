@@ -4,6 +4,7 @@
 #include "unified_buffer/core/types.hpp"
 #include <cstdint>
 #include <memory>
+#include <mutex>
 
 namespace unified_buffer {
 
@@ -123,10 +124,13 @@ class BufferHandle {
   Result<BufferLease> acquire_exclusive();
   Status verify();
   Result<std::uint32_t> checksum();
+  // Copies between the start of the buffer and `dst + dst_offset` /
+  // `src + src_offset`; the offsets are into the caller's memory.
   Status copy_to(void* dst, std::uint64_t dst_offset, std::uint64_t len);
   Status copy_from(const void* src, std::uint64_t src_offset, std::uint64_t len);
   // Returns the raw device pointer (borrowed, tied to this handle + generation).
   Result<void*> device_pointer() const;
+  // The CPU address, or null for device memory and for a stale handle.
   const void* host_data() const;
 
   std::shared_ptr<internal::RuntimeImpl> runtime_impl() const { return rt_; }
@@ -137,7 +141,9 @@ class BufferHandle {
 
   void reset();  // drop ref + null
   Status validate_alive() const;
-  Status ensure_valid(AccessMode want) const;
+  // Locks the buffer and checks that this handle may use it that way.  Nothing,
+  // such as a migration, can then come between the check and the use.
+  Result<std::unique_lock<std::mutex>> lock(AccessMode want) const;
 
   std::shared_ptr<internal::RuntimeImpl> rt_;
   std::shared_ptr<internal::Control> ctl_;

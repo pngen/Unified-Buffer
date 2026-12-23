@@ -99,7 +99,7 @@ The library target is `unified_buffer` and is also exposed as the alias `Unified
 target_link_libraries(your_target PRIVATE UnifiedBuffer::unified_buffer)
 ```
 
-A tiny CLI, `unified-buffer`, prints the runtime version string.
+A small CLI, `unified-buffer`, runs one command (`unified-buffer info`, `stats --json`, `selftest`, and so on; `help` lists them) or, without arguments, an interactive shell. A command that fails exits with status `1`.
 
 ## Core concepts
 

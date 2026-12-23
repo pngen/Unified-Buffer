@@ -9,3 +9,6 @@ foreach(src ${UB_TEST_SOURCES})
   target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME ${name} COMMAND ${name})
 endforeach()
+# test_cli runs the command-line program.
+target_compile_definitions(test_cli PRIVATE UB_CLI_PATH="$<TARGET_FILE:unified-buffer>")
+add_dependencies(test_cli unified-buffer)

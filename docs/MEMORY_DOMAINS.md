@@ -125,10 +125,10 @@ If those conditions are not met, `domain_enabled(PINNED_HOST)` and `domain_enabl
 
 **Backend:** `FileBackedDomain` (`BackendId::FILE_BACKED`).
 
-- **What it is.** Memory-mapped files. Backed by a **file** created/mapped in a base directory. On Windows it uses `CreateFileA` plus `CreateFileMappingA` plus `MapViewOfFile`; on Linux it is intended to use memory-mapped files via `mmap`, but the checked-in non-Windows branch is a stub that returns `unsupported_domain`.
+- **What it is.** Memory-mapped files. Backed by a **file** created/mapped in a base directory. On Windows it uses `CreateFileW` plus `CreateFileMappingW` plus `MapViewOfFile`; on Linux it is intended to use memory-mapped files via `mmap`, but the checked-in non-Windows branch is a stub that returns `unsupported_domain`.
 - **Capabilities.** `HOST_READABLE`, `HOST_WRITABLE`, `CPU_MAPPABLE`, `EXPORTABLE`, `IMPORTABLE`, `PERSISTENT`, `SUPPORTS_EXPLICIT_FLUSH`, `SUPPORTS_EXPLICIT_INVALIDATE`.
 - **Alignment.** `preferred_alignment()` returns `4096`; `default_alignment()` returns `64`.
-- **Base directory.** The `FileBackedDomain` constructor takes an optional `base_dir`. If empty, it resolves to the system temp directory (`GetTempPathA` on Windows, `TMPDIR` or `/tmp` on POSIX). The runtime's `attach_shared_and_file_backends` constructs the domain with `cfg.file_cap` and an *empty* base dir, so the default temp path is used.
+- **Base directory.** The `FileBackedDomain` constructor takes an optional `base_dir`. If empty, it resolves to the system temp directory (`GetTempPathW` on Windows, `TMPDIR` or `/tmp` on POSIX). Paths are read as UTF-8, or as the system code page where they are not valid UTF-8. The runtime's `attach_shared_and_file_backends` constructs the domain with `cfg.file_cap` and an *empty* base dir, so the default temp path is used.
 - **Capacity.** `capacity()` returns `total_capacity` equal to the configured `file_cap`.
 - **Export/import.** `export_handle` returns the file **path**; `import_handle` opens that path and maps it. File import enforces path-traversal protection: it rejects a path containing `..` or a backslash-based traversal segment, rejects paths longer than 1024 characters, and requires the path to be **beneath** the configured base directory (`path_is_beneath`). See [SECURITY.md](SECURITY.md) and [INTEROP.md](INTEROP.md).
 - **Zeroing.** `std::memset` over the mapped view.
@@ -173,7 +173,7 @@ struct NamespaceConfig {
 - `zeroing` sets the namespace default for the zeroing policy.
 - `allow_export` and `allow_import` gate cross-namespace export/import authorization (see [INTEROP.md](INTEROP.md) and [SECURITY.md](SECURITY.md)). Note the runtime currently authorizes import at the namespace level and rejects *cross-namespace* import outright (see [INTEROP.md](INTEROP.md)).
 
-The default namespace (`kDefaultNamespace` = `1`, named `"default"`) is always present and has no quotas (all `0`), `ON_CROSS_OWNER_REUSE` zeroing, and export/import allowed. Additional namespaces are registered at construction from `RuntimeConfig::namespaces` or at runtime via `Runtime::create_namespace`.
+The default namespace (`kDefaultNamespace` = `1`, named `"default"`) is always present and has no quotas (all `0`), `ON_CROSS_OWNER_REUSE` zeroing, and export/import allowed. Additional namespaces are registered at construction from `RuntimeConfig::namespaces` (ids `2`, `3`, and so on) or at runtime via `Runtime::create_namespace`, which returns the id.
 
 ---
 
