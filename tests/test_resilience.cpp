@@ -495,6 +495,23 @@ void test_a_migrated_import_counts_as_an_allocation() {
   CHECK_TRUE(rt.migrate(b.value(), MemoryDomain::HOST).ok());
 }
 
+void test_import_refuses_a_segment_smaller_than_declared() {
+  Runtime rt;
+  auto req = request(4 * kKiB, false, MemoryDomain::SHARED_HOST);
+  req.flags.exportable = true;
+  auto r = rt.allocate(req);
+  CHECK_TRUE(r.ok());
+  if (!r.ok()) return;
+  auto d = rt.export_buffer(r.value());
+  CHECK_TRUE(d.ok());
+  if (!d.ok()) return;
+  for (std::uint64_t size : {std::uint64_t{8} * kKiB, std::uint64_t{1} << 48}) {
+    d.value().size = size;
+    auto bad = rt.import(d.value());
+    CHECK_TRUE(!bad.ok() && bad.error() == ErrorCode::import_failure);
+  }
+}
+
 void test_wrap_external_checks_the_alignment() {
   Runtime rt;
   alignas(64) unsigned char memory[256] = {};
@@ -637,6 +654,7 @@ const Case kCases[] = {
   {"import_checks_the_buffer_not_the_claim", test_import_checks_the_buffer_not_the_claim},
   {"import_verifies_the_alignment", test_import_verifies_the_alignment},
   {"a_migrated_import_counts_as_an_allocation", test_a_migrated_import_counts_as_an_allocation},
+  {"import_refuses_a_segment_smaller_than_declared", test_import_refuses_a_segment_smaller_than_declared},
   {"wrap_external_checks_the_alignment", test_wrap_external_checks_the_alignment},
 #if defined(_WIN32)
   {"an_adopted_view_is_unmapped", test_an_adopted_view_is_unmapped},

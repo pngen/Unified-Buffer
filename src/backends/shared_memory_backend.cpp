@@ -124,7 +124,14 @@ Result<NativeAllocation> SharedMemoryDomain::import_handle(const std::string& na
   HANDLE h = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name.c_str());
   if (!h) return Error(ErrorCode::import_failure, "shared import: OpenFileMapping failed");
   void* view = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
-  if (!view) { CloseHandle(h); return Error(ErrorCode::mapping_failure, "shared import: MapViewOfFile failed"); }
+  if (!view) {
+    // Windows reports a view larger than the segment as one of these two.
+    const DWORD why = GetLastError();
+    CloseHandle(h);
+    if (why == ERROR_ACCESS_DENIED || why == ERROR_INVALID_PARAMETER)
+      return Error(ErrorCode::import_failure, "shared import: segment smaller than declared");
+    return Error(ErrorCode::mapping_failure, "shared import: MapViewOfFile failed");
+  }
   auto st = std::make_shared<SharedState>();
   st->file_map = h;
   st->view = view;
