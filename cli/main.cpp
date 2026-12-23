@@ -69,6 +69,7 @@ void print_stats_json(const RuntimeStats& s) {
 }
 
 bool selftest(Runtime& rt) {
+  auto before = rt.stats();  // the shell can hold buffers and pooled memory of its own
   AllocationRequest req; req.size = 1 << 20; req.domain = MemoryDomain::HOST; req.flags.pooled = false;
   auto r = rt.allocate(req);
   if (!r.ok()) { std::printf("selftest: allocation failed: %s\n", r.message().c_str()); return false; }
@@ -79,7 +80,7 @@ bool selftest(Runtime& rt) {
   auto v = h.verify();
   h.release();
   auto s = rt.stats();
-  bool check = s.ok() && s.value().active_buffers == 0 && s.value().host_bytes == 0;
+  bool check = before.ok() && s.ok() && s.value().active_buffers == before.value().active_buffers && s.value().host_bytes == before.value().host_bytes;
   const bool pass = m.ok() && c.ok() && v.ok() && check;
   std::printf("selftest: %s (checksum=0x%x)\n", pass ? "PASS" : "FAIL", c.ok() ? c.value() : 0);
   return pass;

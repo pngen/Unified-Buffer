@@ -107,6 +107,8 @@ static std::uint64_t file_counter() { static std::atomic<std::uint64_t> c{0}; re
 #if defined(_WIN32)
 Result<NativeAllocation> FileBackedDomain::allocate(std::uint64_t bytes, std::uint64_t alignment) {
   if (bytes == 0) return Error(ErrorCode::invalid_argument, "file alloc: zero size");
+  // A mapped view starts on a 64 KiB boundary, so nothing stricter can be promised.
+  if (alignment > 64 * 1024) return Error(ErrorCode::alignment_error, "file alloc: alignment too large");
   // The file names are a per-process sequence, so another runtime (or an
   // earlier run) may already own the next one.  An existing file is never
   // reused: it can be a buffer someone persisted or still has mapped.

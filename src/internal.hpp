@@ -142,8 +142,11 @@ class RuntimeImpl : public std::enable_shared_from_this<RuntimeImpl> {
   ~RuntimeImpl();
 
   Result<Record> allocate_record(const AllocationRequest& req);
-  Result<ExportDescriptor> export_descriptor(Control& ctl);
-  Result<std::shared_ptr<Control>> import_descriptor(const ExportDescriptor& desc, NamespaceId ns, const std::string& label);
+  // `gen` is the generation the caller's handle was made for.  It is checked under
+  // the buffer's lock, and import and migrate set it to the one the new handle
+  // gets: read later, it could already be that of another thread's migration.
+  Result<ExportDescriptor> export_descriptor(Control& ctl, BufferGeneration gen);
+  Result<std::shared_ptr<Control>> import_descriptor(const ExportDescriptor& desc, NamespaceId ns, const std::string& label, BufferGeneration& gen);
   Result<RuntimeStats> runtime_stats() const;
   Result<std::vector<BackendInfo>> backends_info() const;
   Result<std::vector<DeviceInfo>> devices_info() const;
@@ -152,7 +155,7 @@ class RuntimeImpl : public std::enable_shared_from_this<RuntimeImpl> {
   // reference taken for the handle the caller builds from it.
   std::shared_ptr<Control> register_control(Record rec);
   Result<std::shared_ptr<Control>> wrap_external(const ExternalMemoryDesc& desc);
-  Result<std::shared_ptr<Control>> migrate(const std::shared_ptr<Control>& src, BufferGeneration gen, MemoryDomain target);
+  Result<std::shared_ptr<Control>> migrate(const std::shared_ptr<Control>& src, BufferGeneration& gen, MemoryDomain target);
   void retain(Control* c);         // the caller already holds a reference
   bool try_retain(Control* c);     // false once the last reference is gone
   void drop_ref(Control* c);

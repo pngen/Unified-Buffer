@@ -61,6 +61,8 @@ void SharedMemoryDomain::init() {
 #if defined(_WIN32)
 Result<NativeAllocation> SharedMemoryDomain::allocate(std::uint64_t bytes, std::uint64_t alignment) {
   if (bytes == 0) return Error(ErrorCode::invalid_argument, "shared alloc: zero size");
+  // A mapped view starts on a 64 KiB boundary, so nothing stricter can be promised.
+  if (alignment > 64 * 1024) return Error(ErrorCode::alignment_error, "shared alloc: alignment too large");
   // Unique mapping name.  The size is passed as two halves: dropping the
   // high one would create a mapping smaller than the request.  If an object
   // of that name already exists the call opens it instead of creating one,

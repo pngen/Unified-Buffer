@@ -206,6 +206,82 @@ void test_release_after_shutdown_returns_the_memory() {
   CHECK_FALSE(rt.allocate(request(64, false)).ok());
 }
 
+// Runs `op` on a buffer of generation 1 in several threads while the buffer
+// migrates.  `op` returns the generation it was given, or 0 when it was refused.
+// Counts the results that belong to the generation the migration made.
+template <class Op>
+int results_of_the_next_generation(Op op) {
+  constexpr int kThreads = 3;
+  std::atomic<int> wrong{0};
+  Runtime rt;
+  for (int round = 0; round < 300; ++round) {
+    auto req = request(4 * kKiB, false);
+    req.flags.exportable = true;
+    auto r = rt.allocate(req);
+    CHECK_TRUE(r.ok());
+    if (!r.ok()) break;
+    const BufferHandle& first = r.value();
+    const auto desc = rt.export_buffer(first);
+    CHECK_TRUE(desc.ok());
+    if (!desc.ok()) break;
+    std::atomic<int> running{0};
+    std::atomic<bool> moved{false};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&] {
+        for (bool started = false; !moved.load();) {
+          if (op(rt, first, desc.value()) > 1) ++wrong;
+          if (!started) { started = true; ++running; }
+        }
+      });
+    }
+    while (running.load() < kThreads) std::this_thread::yield();
+    auto m = rt.migrate(first, MemoryDomain::SHARED_HOST);
+    moved.store(true);
+    for (auto& th : threads) th.join();
+    CHECK_TRUE(m.ok() && m.value().generation() == 2);
+  }
+  return wrong.load();
+}
+
+// A handle or descriptor of generation 1 must not lead to the buffer that a
+// migration on another thread makes at the same moment.
+void test_a_racing_migration_leaves_no_way_past_the_generation() {
+  CHECK_EQ(results_of_the_next_generation([](Runtime& rt, const BufferHandle& h, const ExportDescriptor&) {
+    auto d = rt.export_buffer(h);
+    return d.ok() ? d.value().generation : 0;
+  }), 0);
+  CHECK_EQ(results_of_the_next_generation([](Runtime& rt, const BufferHandle&, const ExportDescriptor& desc) {
+    auto i = rt.import(desc);
+    return i.ok() ? i.value().generation() : 0;
+  }), 0);
+  CHECK_EQ(results_of_the_next_generation([](Runtime& rt, const BufferHandle& h, const ExportDescriptor&) {
+    auto same = rt.migrate(h, MemoryDomain::HOST);  // it is there already
+    return same.ok() ? same.value().generation() : 0;
+  }), 0);
+}
+
+// A migrated buffer keeps the alignment it states.  A mapped view cannot have
+// more than 64 KiB, so such a migration is refused and the buffer stays.
+void test_migration_keeps_the_stated_alignment() {
+  Runtime rt;
+  constexpr std::uint64_t kAlignment = 128 * kKiB;
+  ExternalMemoryDesc ext;
+  ext.pointer = _aligned_malloc(4 * kKiB, kAlignment);
+  ext.size = 4 * kKiB;
+  ext.alignment = kAlignment;
+  auto r = rt.wrap_external(ext);
+  CHECK_TRUE(r.ok());
+  for (MemoryDomain target : {MemoryDomain::SHARED_HOST, MemoryDomain::MMAP_STORAGE}) {
+    auto m = rt.migrate(r.value(), target);
+    CHECK_TRUE(!m.ok() && m.error() == ErrorCode::alignment_error);
+    CHECK_TRUE(r.value().host_data() == ext.pointer);
+  }
+  CHECK_EQ(stats(rt).bytes_committed, 0);
+  r.value().release();
+  _aligned_free(ext.pointer);  // borrowed: still the caller's
+}
+
 // invalidate() meets buffers whose last handle is just being dropped.
 void test_invalidate_during_release() {
   Runtime rt;
@@ -384,6 +460,41 @@ void test_import_verifies_the_alignment() {
   CHECK_TRUE(!bad.ok() && bad.error() == ErrorCode::import_failure);
 }
 
+// A migrated import is an allocation of the runtime: it takes a slot of the
+// namespace's allocation-count quota and gives it back.
+void test_a_migrated_import_counts_as_an_allocation() {
+  Runtime rt;
+  NamespaceConfig nsc;
+  nsc.name = "counted";
+  nsc.allocation_count_quota = 2;
+  auto ns = rt.create_namespace(nsc);
+  CHECK_TRUE(ns.ok());
+  if (!ns.ok()) return;
+  auto req = request(64 * kKiB, false, MemoryDomain::SHARED_HOST);
+  req.ns = ns.value();
+  req.flags.exportable = true;
+  auto source = rt.allocate(req);  // the first slot
+  CHECK_TRUE(source.ok());
+  if (!source.ok()) return;
+  auto d = rt.export_buffer(source.value());
+  CHECK_TRUE(d.ok());
+  if (!d.ok()) return;
+  auto a = rt.import(d.value(), ns.value());
+  auto b = rt.import(d.value(), ns.value());
+  CHECK_TRUE(a.ok() && b.ok());
+  if (!a.ok() || !b.ok()) return;
+  auto moved = rt.migrate(a.value(), MemoryDomain::HOST);  // the second slot
+  CHECK_TRUE(moved.ok());
+  if (!moved.ok()) return;
+  auto refused = rt.migrate(b.value(), MemoryDomain::HOST);
+  CHECK_TRUE(!refused.ok() && refused.error() == ErrorCode::quota_exceeded);
+  CHECK_EQ(stats(rt).host_bytes, 64 * kKiB);
+  CHECK_TRUE(b.value().host_data() != nullptr);  // the refused buffer is as it was
+  a.value().release();
+  moved.value().release();
+  CHECK_TRUE(rt.migrate(b.value(), MemoryDomain::HOST).ok());
+}
+
 void test_wrap_external_checks_the_alignment() {
   Runtime rt;
   alignas(64) unsigned char memory[256] = {};
@@ -525,6 +636,7 @@ const Case kCases[] = {
   {"moved_from_guards_have_no_address", test_moved_from_guards_have_no_address},
   {"import_checks_the_buffer_not_the_claim", test_import_checks_the_buffer_not_the_claim},
   {"import_verifies_the_alignment", test_import_verifies_the_alignment},
+  {"a_migrated_import_counts_as_an_allocation", test_a_migrated_import_counts_as_an_allocation},
   {"wrap_external_checks_the_alignment", test_wrap_external_checks_the_alignment},
 #if defined(_WIN32)
   {"an_adopted_view_is_unmapped", test_an_adopted_view_is_unmapped},
@@ -532,6 +644,8 @@ const Case kCases[] = {
 #endif
   {"cuda_alignment_and_addresses", test_cuda_alignment_and_addresses},
   {"invalidate_during_release", test_invalidate_during_release},
+  {"a_racing_migration_leaves_no_way_past_the_generation", test_a_racing_migration_leaves_no_way_past_the_generation},
+  {"migration_keeps_the_stated_alignment", test_migration_keeps_the_stated_alignment},
 };
 
 // Runs every case, or only the one named on the command line.

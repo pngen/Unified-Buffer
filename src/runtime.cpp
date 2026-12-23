@@ -748,7 +748,7 @@ std::vector<std::pair<std::string, std::string>> RuntimeImpl::decisions() const 
   return std::vector<std::pair<std::string, std::string>>(dec_.begin(), dec_.end());
 }
 
-Result<std::shared_ptr<Control>> RuntimeImpl::migrate(const std::shared_ptr<Control>& src, BufferGeneration gen, MemoryDomain target) {
+Result<std::shared_ptr<Control>> RuntimeImpl::migrate(const std::shared_ptr<Control>& src, BufferGeneration& gen, MemoryDomain target) {
   if (closed()) return Error(ErrorCode::closed, "runtime is closed");
   std::lock_guard<std::mutex> lk(src->mtx);
   Record& rec = src->rec;
@@ -784,6 +784,9 @@ Result<std::shared_ptr<Control>> RuntimeImpl::migrate(const std::shared_ptr<Cont
   if (!commit.ok()) { tdom->free(newbacking); unreserve_amount(rec.ns, target, class_size); return commit.err(); }
   // Verify destination before discarding the source.
   auto vchk = tdom->verify(newbacking, 0, newbacking.committed);
+  // An import holds no allocation slot.  Its new backing is an allocation of the
+  // runtime and needs one.
+  if (vchk.ok() && !rec.counted) vchk = reserve_count(rec.ns);
   if (!vchk.ok()) {
     // The destination is committed by now: give exactly that back (free()
     // clears the descriptor, so the size is taken first).
@@ -809,7 +812,8 @@ Result<std::shared_ptr<Control>> RuntimeImpl::migrate(const std::shared_ptr<Cont
   // source was: the buffer is runtime-owned from here on.
   rec.ownership = Ownership::RUNTIME;
   rec.accounted = true;
-  ++rec.generation;
+  rec.counted = true;
+  gen = ++rec.generation;
   rec.state = BufferState::ALLOCATED;
   rec.meta_crc = meta_crc_of(rec);
   // Release the old authority.  Borrowed memory stays the caller's and is
@@ -871,15 +875,12 @@ Result<BufferHandle> Runtime::migrate(const BufferHandle& h, MemoryDomain target
   if (!alive.ok()) return alive.err();
   // A buffer is accounted and freed by the runtime that created it.
   if (h.rt_ != impl_) return Error(ErrorCode::invalid_argument, "migrate: handle belongs to another runtime");
-  auto ctl = impl_->migrate(h.ctl_, h.gen_, target);
+  BufferGeneration gen = h.gen_;
+  auto ctl = impl_->migrate(h.ctl_, gen, target);
   if (!ctl.ok()) return ctl.err();
   // The migrated control has a new generation; return a fresh handle.
   BufferHandle out;
-  out.rt_ = impl_; out.ctl_ = ctl.value(); out.id_ = ctl.value()->rec.id; out.valid_ = true;
-  {
-    std::lock_guard<std::mutex> lk(ctl.value()->mtx);
-    out.gen_ = ctl.value()->rec.generation;
-  }
+  out.rt_ = impl_; out.ctl_ = ctl.value(); out.id_ = ctl.value()->rec.id; out.gen_ = gen; out.valid_ = true;
   impl_->retain(ctl.value().get());
   return ok(std::move(out));
 }
@@ -889,19 +890,16 @@ Result<ExportDescriptor> Runtime::export_buffer(const BufferHandle& h) {
   auto alive = h.validate_alive();
   if (!alive.ok()) return alive.err();
   if (h.rt_ != impl_) return Error(ErrorCode::invalid_argument, "export: handle belongs to another runtime");
-  return impl_->export_descriptor(*h.ctl_);
+  return impl_->export_descriptor(*h.ctl_, h.gen_);
 }
 
 Result<BufferHandle> Runtime::import(const ExportDescriptor& desc, NamespaceId ns, const std::string& label) {
   if (!impl_) return Error(ErrorCode::closed, "runtime is closed");
-  auto ctl = impl_->import_descriptor(desc, ns, label);
+  BufferGeneration gen = 0;
+  auto ctl = impl_->import_descriptor(desc, ns, label, gen);
   if (!ctl.ok()) return ctl.err();
   BufferHandle h;
-  h.rt_ = impl_; h.ctl_ = ctl.value(); h.id_ = ctl.value()->rec.id; h.valid_ = true;
-  {
-    std::lock_guard<std::mutex> lk(ctl.value()->mtx);
-    h.gen_ = ctl.value()->rec.generation;
-  }
+  h.rt_ = impl_; h.ctl_ = ctl.value(); h.id_ = ctl.value()->rec.id; h.gen_ = gen; h.valid_ = true;
   return ok(std::move(h));
 }
 

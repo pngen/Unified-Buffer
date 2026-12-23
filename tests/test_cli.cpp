@@ -66,12 +66,14 @@ void test_arguments_are_checked() {
 
 void test_shell() {
   const auto script = std::filesystem::temp_directory_path() / ("ub-cli-" + std::to_string(std::rand()) + ".txt");
-  { std::ofstream f(script); f << "alloc 4096\n\nmigrate 1 pinnd\nmigrate 1 shared\ninspect 1\nfree 1\nquit\n"; }
+  { std::ofstream f(script); f << "alloc 4096\nselftest\n\nmigrate 1 pinnd\nmigrate 1 shared\ninspect 1\nfree 1\nquit\n"; }
   const Run r = run("< \"" + script.string() + "\"");
   std::error_code ec;
   std::filesystem::remove(script, ec);
   CHECK_EQ(r.code, 0);
   CHECK_TRUE(r.out.find("unknown domain: pinnd") != std::string::npos);
+  // The buffer of the session is not a leak of the self-test.
+  CHECK_TRUE(r.out.find("selftest: PASS") != std::string::npos);
   // The empty line did not end the session.
   CHECK_TRUE(r.out.find("migrated id=1 -> SHARED_HOST new_gen=2") != std::string::npos);
   CHECK_TRUE(r.out.find("freed id=1") != std::string::npos);

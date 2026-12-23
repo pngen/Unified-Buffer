@@ -16,9 +16,10 @@ std::uint32_t meta_crc_of(const Record& r) {
   crc = crc32c(&r.alignment, sizeof(r.alignment), crc);
   return crc;
 }
-Result<ExportDescriptor> RuntimeImpl::export_descriptor(Control& ctl) {
+Result<ExportDescriptor> RuntimeImpl::export_descriptor(Control& ctl, BufferGeneration gen) {
   std::lock_guard<std::mutex> lk(ctl.mtx);
   const Record& r = ctl.rec;
+  if (gen != r.generation) { ++telem_.stale_generation_rejections; return Error(ErrorCode::stale_generation, "export: stale generation"); }
   if (r.flags.exportable == false) return Error(ErrorCode::permission_failure, "export: buffer not exportable");
   // The namespace policy gates export as well as the per-buffer flag.
   auto owner_ns = namespace_info(r.ns);
@@ -62,7 +63,7 @@ Result<ExportDescriptor> RuntimeImpl::export_descriptor(Control& ctl) {
   return ok(std::move(d));
 }
 
-Result<std::shared_ptr<Control>> RuntimeImpl::import_descriptor(const ExportDescriptor& desc, NamespaceId ns, const std::string& label) {
+Result<std::shared_ptr<Control>> RuntimeImpl::import_descriptor(const ExportDescriptor& desc, NamespaceId ns, const std::string& label, BufferGeneration& gen) {
   if (closed()) return Error(ErrorCode::closed, "runtime is closed");
   if (desc.format_version != kExportFormatVersion) return Error(ErrorCode::import_failure, "import: unsupported format version");
   if (desc.size == 0) return Error(ErrorCode::import_failure, "import: zero size");
@@ -116,6 +117,7 @@ Result<std::shared_ptr<Control>> RuntimeImpl::import_descriptor(const ExportDesc
     }
     ++telem_.import_count;
     note("import", std::string(to_string(desc.domain)) + " id=" + std::to_string(rec.id.lo));
+    gen = rec.generation;
     return ok(register_control(std::move(rec)));
   }
 
@@ -137,6 +139,7 @@ Result<std::shared_ptr<Control>> RuntimeImpl::import_descriptor(const ExportDesc
       return Error(ErrorCode::permission_failure, exported ? "import: cross-namespace import not authorized" : "import: buffer was not exported");
     }
     ++telem_.import_count;
+    gen = desc.generation;  // the one lookup() checked
     return ctl;
   }
   return Error(ErrorCode::import_failure, "import: unsupported handle kind");
